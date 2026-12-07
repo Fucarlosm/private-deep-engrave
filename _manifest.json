@@ -1,0 +1,46 @@
+{
+  "manifest_version": 2,
+  "id": "github.fucarlosm.private-deep-engrave",
+  "version": "0.1.0",
+  "name": "私聊深度刻印",
+  "description": "只对白名单私聊生效的记忆插件：从 MaiBot 既有摘要中提炼可陈述的事实，刻印为不随衰减丢失的精确记忆，并以独立嵌入模型加速召回。不学习人设与说话方式。",
+  "author": {
+    "name": "Fucarlosm",
+    "url": "https://github.com/Fucarlosm"
+  },
+  "license": "GPL-3.0-or-later",
+  "urls": {
+    "repository": "https://github.com/Fucarlosm/private-deep-engrave",
+    "homepage": "https://github.com/Fucarlosm/private-deep-engrave",
+    "documentation": "https://github.com/Fucarlosm/private-deep-engrave/blob/main/README.md",
+    "issues": "https://github.com/Fucarlosm/private-deep-engrave/issues"
+  },
+  "host_application": {
+    "min_version": "1.4.0",
+    "max_version": "1.4.99"
+  },
+  "sdk": {
+    "min_version": "2.0.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [],
+  "plugin_type": "data",
+  "capabilities": [
+    "config.get"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  },
+  "display": {
+    "icon": {
+      "type": "local",
+      "value": "assets/icon.svg",
+      "fallback": "bookmark",
+      "background": "#1C272C"
+    }
+  },
+  "changelog": "CHANGELOG.md"
+}
