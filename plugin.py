@@ -1,0 +1,1413 @@
+"""私聊深度刻印 — 主插件入口。
+
+职责边界：
+* 只对白名单私聊生效；
+* 只消费 MaiBot 既有摘要，不重复生成摘要；
+* 只刻印可陈述的事实，不学习任何人设、语气、口癖、动作写法；
+* 不发消息、不改主程序配置、不写源码。
+
+嵌入与学习用 LLM 均为插件独立配置，失败时一律降级而不阻塞回复。
+
+兼容两条插件体系：
+* **1.x**（1.4+）：``create_plugin()`` 工厂 + ``maibot_sdk`` 装饰器组件；
+* **0.x**（约 0.10–0.12）：``@register_plugin`` + ``get_plugin_components()``，
+  实现见 ``core/legacy_shim.py``，数据格式与新版本完全一致。
+
+模块顶部通过 ``importorskip`` 风格探测当前宿主：装不到 ``maibot_sdk`` 就说明
+是 0.x 环境，此时不导入任何新 SDK 符号，交由 legacy 分支接管。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# ── 宿主探测：先判断是 1.x（maibot_sdk）还是 0.x（src.plugin_system）──────
+try:  # 1.x 路径
+    from maibot_sdk import API, HookHandler, MaiBotPlugin, Tool
+    from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
+
+    _SDK_AVAILABLE = True
+except Exception:  # pragma: no cover - 0.x 环境
+    _SDK_AVAILABLE = False
+
+    class MaiBotPlugin:  # type: ignore[no-redef]
+        """0.x 环境下的占位基类，仅在类型检查时使用。"""
+
+    def API(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
+        def decorator(func: Any) -> Any:
+            return func
+
+        return decorator
+
+    def HookHandler(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
+        def decorator(func: Any) -> Any:
+            return func
+
+        return decorator
+
+    def Tool(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
+        def decorator(func: Any) -> Any:
+            return func
+
+        return decorator
+
+    class HookMode:  # type: ignore[no-redef]
+        BLOCKING = "blocking"
+        OBSERVE = "observe"
+
+    class ToolParameterInfo:  # type: ignore[no-redef]
+        def __init__(self, **kwargs: Any) -> None:
+            self.__dict__.update(kwargs)
+
+    class ToolParamType:  # type: ignore[no-redef]
+        STRING = "string"
+        INTEGER = "integer"
+        NUMBER = "number"
+        BOOLEAN = "boolean"
+
+# ── 内部实现导入 ────────────────────────────────────────────────
+# 1.x 以包形式加载（submodule_search_locations 指向插件目录），相对导入可用；
+# 0.x 用 spec_from_file_location 直接执行本文件，模块名可能含非法字符，
+# 相对导入不可靠，因此统一走「把插件目录加入 sys.path 后按绝对名导入」。
+_PLUGIN_DIR = Path(__file__).resolve().parent
+if str(_PLUGIN_DIR) not in __import__("sys").path:
+    __import__("sys").path.insert(0, str(_PLUGIN_DIR))
+
+from engrave_core.config_model import (  # noqa: E402
+    EngraveConfig,
+    is_user_allowed,
+    mask_key,
+    parse_config,
+    scope_dir_name,
+    scope_key,
+)
+from engrave_core.learning import LearningPipeline, build_summary_prompt  # noqa: E402
+from engrave_core.memory import (  # noqa: E402
+    DepthPolicy,
+    MemoryWriter,
+    Recaller,
+    RecallHit,
+    render_hits,
+    render_resident,
+    touch_access,
+)
+from engrave_core.preflight import check_conflicts, should_block  # noqa: E402
+from engrave_core.providers import EmbeddingClient, LLMClient  # noqa: E402
+from engrave_core.retrieval import VectorIndexManager  # noqa: E402
+from engrave_core.store import EngraveStore, validate_item_id  # noqa: E402
+
+
+@dataclass(slots=True)
+class RuntimeState:
+    """单次运行期内的统计与状态。"""
+
+    started_at: float = 0.0
+    learned_cycles: int = 0
+    learned_items: int = 0
+    recall_calls: int = 0
+    recall_hits: int = 0
+    last_learn_at: str = ""
+    last_learn_error: str = ""
+    last_preflight_at: str = ""
+    last_remind_at: float = 0.0
+    blocked_reason: str = ""
+
+
+class PrivateDeepEngravePlugin(MaiBotPlugin):
+    """私聊深度刻印插件。"""
+
+    config_model = EngraveConfig
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cfg: Optional[EngraveConfig] = None
+        # 每个白名单私聊一个独立库，避免不同用户之间串味
+        self._stores: Dict[str, EngraveStore] = {}
+        self._vectors: Dict[str, VectorIndexManager] = {}
+        self._writers: Dict[str, MemoryWriter] = {}
+        self._recallers: Dict[str, Recaller] = {}
+        self._store: Optional[EngraveStore] = None
+        self._embedding: Optional[EmbeddingClient] = None
+        self._llm: Optional[LLMClient] = None
+        self._learning: Optional[LearningPipeline] = None
+        self._state = RuntimeState()
+        # (scope_key, 消息载荷) 队列
+        self._pending_messages: List[tuple[str, Dict[str, Any]]] = []
+        self._worker: Optional[asyncio.Task] = None
+        self._stopping = False
+        self._preflight_result: Any = None
+
+    # ══════════════════════════════════════════════════════════
+    # 生命周期
+    # ══════════════════════════════════════════════════════════
+
+    async def on_load(self) -> None:
+        """加载配置、建立存储、启动后台学习任务。"""
+
+        self._state.started_at = time.time()
+        cfg = parse_config(self._safe_config_data())
+        self._cfg = cfg
+
+        if not cfg.plugin.enabled:
+            self._log_info("插件未启用（plugin.enabled = false），仅加载不运行")
+            return
+
+        self._embedding = EmbeddingClient(cfg.embedding)
+        self._llm = LLMClient(cfg.learning.llm)
+        self._learning = LearningPipeline(
+            self._llm if cfg.learning.enabled else None,
+            cfg.learning.min_confidence,
+            cfg.learning.require_verbatim_match,
+        )
+
+        scopes = self._allowed_scopes()
+        if not scopes:
+            self._log_warning("scope.allow_users 为空且 fail_closed=true，插件不会学习或召回任何私聊")
+            return
+
+        root = self._resolve_root(cfg.storage.dir)
+        depth_policy = DepthPolicy(
+            cfg.engrave.depth2_evidence,
+            cfg.engrave.depth3_evidence,
+            cfg.engrave.depth4_evidence,
+        )
+
+        for platform, user_id in scopes:
+            key = scope_key(platform, user_id)
+            store = EngraveStore(root, key, cfg.storage)
+            await store.load()
+            vectors = VectorIndexManager(store, self._embedding, cfg.embedding.rebuild_per_cycle)
+            await vectors.load()
+
+            self._stores[key] = store
+            self._vectors[key] = vectors
+            self._writers[key] = MemoryWriter(
+                store, vectors, self._embedding, depth_policy, cfg.engrave.merge_similarity
+            )
+            self._recallers[key] = Recaller(
+                store,
+                vectors,
+                self._embedding,
+                cfg.recall.threshold,
+                cfg.recall.max_items,
+                query_timeout_ms=self._query_embed_budget(cfg),
+            )
+
+        # 单用户时默认作用域就是它；多用户时召回需要按会话精确匹配，暂不猜测
+        self._store = next(iter(self._stores.values())) if len(self._stores) == 1 else None
+        if len(self._stores) > 1:
+            self._log_warning(
+                f"检测到 {len(self._stores)} 个白名单私聊：学习按用户精确分库，"
+                "自动召回仅在第一阶段支持单用户，多用户时跳过自动注入以免串味"
+            )
+
+        await self._run_preflight()
+        await self._bootstrap_vectors()
+
+        self._stopping = False
+        self._worker = asyncio.create_task(self._learning_loop())
+
+        total_items = sum(len(store.all_items()) for store in self._stores.values())
+        self._log_info(
+            f"已加载：作用域 {', '.join(self._stores)}，"
+            f"条目 {total_items}，"
+            f"嵌入 {'就绪' if self._embedding.ready else '未配置'}，"
+            f"学习LLM {'就绪' if self._learning.ready else '未配置'}"
+        )
+
+    async def on_unload(self) -> None:
+        """停止后台任务并落盘。"""
+
+        self._stopping = True
+        if self._worker is not None:
+            self._worker.cancel()
+            try:
+                await self._worker
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._worker = None
+        for store in self._stores.values():
+            try:
+                await store.flush()
+            except Exception as exc:
+                self._log_warning(f"卸载落盘失败: {exc}")
+        for client in (self._embedding, self._llm):
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
+
+    def on_config_update(self, scope: str, config_data: Dict[str, Any], version: str) -> None:
+        """处理配置热更新。
+
+        插件自身配置变化时重建运行时对象；主程序 bot 配置变化时只重跑合规检测。
+
+        注意：``VectorIndexManager`` 与 ``MemoryWriter`` 内部持有嵌入客户端，
+        因此换客户端时必须一并重建，否则仍会用旧配置（例如仍认为模型未配置）。
+        """
+
+        if scope == "self":
+            cfg = parse_config(config_data)
+            self._cfg = cfg
+
+            old_embedding = self._embedding
+            self._embedding = EmbeddingClient(cfg.embedding)
+            self._llm = LLMClient(cfg.learning.llm)
+            if old_embedding is not None:
+                self._spawn(old_embedding.aclose())
+
+            if self._learning is not None:
+                self._learning = LearningPipeline(
+                    self._llm if cfg.learning.enabled else None,
+                    cfg.learning.min_confidence,
+                    cfg.learning.require_verbatim_match,
+                )
+
+            depth_policy = DepthPolicy(
+                cfg.engrave.depth2_evidence,
+                cfg.engrave.depth3_evidence,
+                cfg.engrave.depth4_evidence,
+            )
+
+            # 存储与记忆条目保留，只把依赖模型的组件换成新客户端
+            for key, store in self._stores.items():
+                vectors = VectorIndexManager(store, self._embedding, cfg.embedding.rebuild_per_cycle)
+                self._vectors[key] = vectors
+                self._writers[key] = MemoryWriter(
+                    store, vectors, self._embedding, depth_policy, cfg.engrave.merge_similarity
+                )
+                self._recallers[key] = Recaller(
+                    store,
+                    vectors,
+                    self._embedding,
+                    cfg.recall.threshold,
+                    cfg.recall.max_items,
+                    query_timeout_ms=self._query_embed_budget(cfg),
+                )
+
+            # 配置变了，作用域可能也变了；重新加载一次以便生效
+            self._spawn(self._reload_runtime(cfg))
+            self._log_info("插件配置已热更新")
+            return
+
+        if scope == "bot" and self._cfg is not None and self._cfg.preflight.check_jargon:
+            self._spawn(self._run_preflight())
+
+    async def _reload_runtime(self, cfg: EngraveConfig) -> None:
+        """按新配置重新加载存储与向量索引（后台执行，不阻塞配置保存）。"""
+
+        try:
+            for key, manager in self._vectors.items():
+                await manager.load()
+            if self._embedding is not None and self._embedding.ready:
+                for key, manager in self._vectors.items():
+                    try:
+                        await manager.rebuild()
+                    except Exception as exc:
+                        self._log_debug(f"热更新后重建向量失败[{key}]: {exc}")
+            self._log_info(
+                f"运行时已按新配置重载：嵌入 {'就绪' if self._embedding and self._embedding.ready else '未配置'}，"
+                f"学习LLM {'就绪' if self._llm and self._llm.ready else '未配置'}"
+            )
+        except Exception as exc:
+            self._log_warning(f"热更新重载失败: {exc}")
+
+    # ══════════════════════════════════════════════════════════
+    # Hook：消息入库
+    # ══════════════════════════════════════════════════════════
+
+    @HookHandler("chat.receive.after_process", mode=HookMode.OBSERVE)
+    async def on_message_received(self, message: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
+        """登记私聊消息，供后台按节流批量学习。
+
+        OBSERVE 模式：绝不改写消息、绝不阻塞主链。
+        """
+
+        if not self._enabled() or not isinstance(message, dict):
+            return
+
+        try:
+            platform = str(message.get("platform") or "").strip()
+            info = message.get("message_info") or {}
+            user_info = info.get("user_info") or {}
+            user_id = str(user_info.get("user_id") or "").strip()
+            group_info = info.get("group_info")
+            if not platform or not user_id:
+                return
+            if group_info:  # 群聊不处理
+                return
+            if not is_user_allowed(self._cfg, scope_key(platform, user_id)):
+                return
+
+            text = str(message.get("processed_plain_text") or "").strip()
+            if not text:
+                return
+
+            key = scope_key(platform, user_id)
+            self._pending_messages.append(
+                (
+                    key,
+                    {
+                        "message_id": str(message.get("message_id") or ""),
+                        "text": text[:1000],
+                        "timestamp": str(message.get("timestamp") or ""),
+                    },
+                )
+            )
+            # 防止长期无人消费导致内存膨胀
+            if len(self._pending_messages) > 500:
+                self._pending_messages = self._pending_messages[-500:]
+        except Exception as exc:
+            self._log_debug(f"消息登记失败: {exc}")
+
+    # ══════════════════════════════════════════════════════════
+    # Hook：回复生成前注入
+    # ══════════════════════════════════════════════════════════
+
+    @HookHandler("maisaka.replyer.before_model_request", mode=HookMode.BLOCKING)
+    async def on_before_model_request(
+        self,
+        items: Any = None,
+        match_text: str = "",
+        reply_message_id: str = "",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """在模型请求前追加刻印上下文。
+
+        整个召回受 ``recall.timeout_ms`` 约束，超时静默跳过。
+        """
+
+        if not self._enabled() or not self._cfg.recall.enabled:
+            return {"action": "continue"}
+        if not isinstance(items, list) or not items:
+            return {"action": "continue"}
+
+        try:
+            if not self._session_allowed(str(kwargs.get("session_id") or "")):
+                return {"action": "continue"}
+
+            block = await asyncio.wait_for(
+                self._build_recall_block(str(match_text or "")),
+                timeout=max(20, int(self._cfg.recall.timeout_ms)) / 1000.0,
+            )
+            if not block:
+                return {"action": "continue"}
+
+            item = self._build_system_item(block)
+            if item is None:
+                return {"action": "continue"}
+
+            items.append(item)
+            return {"action": "continue", "modified_kwargs": {"items": items}}
+        except asyncio.TimeoutError:
+            self._log_debug("召回超时，本轮跳过注入")
+            return {"action": "continue"}
+        except Exception as exc:
+            self._log_debug(f"注入失败: {exc}")
+            return {"action": "continue"}
+
+    @staticmethod
+    def _build_system_item(text: str) -> Optional[Dict[str, Any]]:
+        """构造 Host 可反序列化的系统消息 Item。
+
+        Host 的 Context Item 快照格式为::
+
+            {"item_type": "SystemMessageItem",
+             "meta": {"item_id": ..., "logical_turn_id": ..., "timestamp": ...},
+             "parts": [{"type": "text", "text": ...}]}
+
+        直接塞 ``{"type": "text"}`` 会被 Host 判为结构不合法并静默丢弃，
+        因此这里按官方快照结构显式构造。
+        """
+
+        body = str(text or "").strip()
+        if not body:
+            return None
+        return {
+            "item_type": "SystemMessageItem",
+            "meta": {
+                "item_id": f"engrave_{uuid.uuid4().hex[:16]}",
+                "logical_turn_id": None,
+                "timestamp": datetime.now().isoformat(),
+            },
+            "parts": [{"type": "text", "text": body}],
+        }
+
+    async def _build_recall_block(self, query: str) -> str:
+        """组装召回文本：按需命中优先，其次常驻条目。
+
+        仅单用户作用域时自动注入；多用户时无法从会话 ID 安全反推用户，
+        为避免串味直接跳过（Tool 仍可被动查询）。
+        """
+
+        if self._store is None or self._cfg is None:
+            return ""
+
+        recaller = self._recallers.get(self._store.scope_key)
+        if recaller is None:
+            return ""
+
+        self._state.recall_calls += 1
+        blocks: List[str] = []
+
+        hits: List[RecallHit] = []
+        if query:
+            hits = await recaller.search(query)
+        if hits:
+            self._state.recall_hits += len(hits)
+            blocks.append(render_hits(hits))
+            touch_access(self._store, [hit.item for hit in hits])
+
+        resident_cfg = self._cfg.recall.resident
+        if resident_cfg.enabled:
+            injected_ids = {hit.item.id for hit in hits}
+            residents = [
+                item
+                for item in recaller.resident(
+                    resident_cfg.min_depth, resident_cfg.max_items, resident_cfg.max_chars
+                )
+                if item.id not in injected_ids
+            ]
+            if residents:
+                blocks.append(render_resident(residents))
+
+        return "\n\n".join(block for block in blocks if block)
+
+    # ══════════════════════════════════════════════════════════
+    # 后台学习
+    # ══════════════════════════════════════════════════════════
+
+    async def _learning_loop(self) -> None:
+        """周期性检查节流条件并执行学习。"""
+
+        cfg = self._cfg
+        if cfg is None:
+            return
+        interval = max(1, int(cfg.learning.poll_interval_minutes)) * 60
+        while not self._stopping:
+            try:
+                await asyncio.sleep(min(60, interval))
+                if self._should_learn():
+                    await self._run_learning_cycle()
+                    await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._state.last_learn_error = str(exc)
+                self._log_warning(f"学习循环异常: {exc}")
+
+    def _should_learn(self) -> bool:
+        """判断本轮是否满足节流条件。"""
+
+        cfg = self._cfg
+        if cfg is None or self._learning is None:
+            return False
+        if not cfg.learning.enabled or not self._learning.ready:
+            return False
+        if self._state.blocked_reason:
+            return False
+        return len(self._pending_messages) >= max(1, int(cfg.learning.batch_message_threshold))
+
+    async def _run_learning_cycle(self) -> None:
+        """执行一轮学习：按作用域分组后各自抽取 → 闸门 → 合并。"""
+
+        cfg = self._cfg
+        if cfg is None or self._learning is None or self._store is None:
+            return
+
+        batch = self._pending_messages[:]
+        self._pending_messages.clear()
+
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for key, entry in batch:
+            grouped.setdefault(key, []).append(entry)
+
+        for key, entries in grouped.items():
+            store = self._stores.get(key)
+            writer = self._writers.get(key)
+            if store is None or writer is None:
+                continue
+            await self._learn_one_scope(cfg, key, entries, store, writer)
+
+    async def _learn_one_scope(
+        self,
+        cfg: EngraveConfig,
+        key: str,
+        entries: List[Dict[str, Any]],
+        store: EngraveStore,
+        writer: MemoryWriter,
+    ) -> None:
+        """对单个作用域执行一轮学习。"""
+
+        source_ids = [entry["message_id"] for entry in entries if entry.get("message_id")]
+
+        try:
+            summary = await self._collect_summary(entries)
+            if not summary:
+                self._state.last_learn_error = "未取得可用摘要"
+                return
+
+            candidates, error = await self._learning.extract(  # type: ignore[union-attr]
+                summary, cfg.learning.max_chars_per_call
+            )
+            if error:
+                self._state.last_learn_error = error
+                return
+
+            limited = candidates[: max(1, int(cfg.learning.max_write_per_cycle))]
+            self._state.last_learn_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if not limited:
+                self._state.last_learn_error = ""
+                return
+
+            items = [candidate.to_item(source_ids) for candidate in limited]
+            outcome = await writer.merge(items)
+
+            self._state.learned_cycles += 1
+            self._state.learned_items += outcome.created + outcome.reinforced
+            self._state.last_learn_error = ""
+
+            if cfg.embedding.enabled and self._embedding is not None and self._embedding.ready:
+                self._spawn(self._safe_rebuild_vectors(key))
+
+            self._log_info(
+                f"学习完成[{key}]：新增 {outcome.created}、强化 {outcome.reinforced}、"
+                f"更新 {outcome.superseded}、跳过 {outcome.skipped}"
+            )
+        except Exception as exc:
+            self._state.last_learn_error = str(exc)
+            self._log_warning(f"学习周期失败[{key}]: {exc}")
+
+    async def _collect_summary(self, batch: List[Dict[str, Any]]) -> str:
+        """从 MaiBot 既有摘要中收集可抽取文本。
+
+        优先读取 Maisaka 上下文压缩摘要；其次取本轮消息作为兜底材料。
+        不调用摘要模型，不重复生成摘要。
+        """
+
+        cfg = self._cfg
+        if cfg is None:
+            return ""
+
+        compaction = await self._read_compaction_summary()
+        episodes = [entry["text"] for entry in batch[-12:] if entry.get("text")]
+
+        if cfg.learning.source == "compaction":
+            return build_summary_prompt(compaction, None)
+        if cfg.learning.source == "episode":
+            return build_summary_prompt(None, episodes)
+        return build_summary_prompt(compaction, episodes)
+
+    async def _read_compaction_summary(self) -> Optional[Dict[str, Any]]:
+        """尝试读取最新的上下文压缩摘要文件。
+
+        MaiBot 将压缩摘要落在 ``data/<bot>/logs/maisaka_prompt/context_compaction``
+        或实例级 ``bots/*/logs/...``；这里做容错扫描，找不到就返回 None，
+        由消息兜底材料继续工作。
+        """
+
+        try:
+            root = self._instance_root()
+        except Exception:
+            return None
+
+        latest: Optional[Path] = None
+        latest_mtime = 0.0
+        patterns = [
+            "bots/*/logs/maisaka_prompt/context_compaction/**/*.json",
+            "data/*/logs/maisaka_prompt/context_compaction/**/*.json",
+        ]
+        for pattern in patterns:
+            for path in root.glob(pattern):
+                try:
+                    mtime = path.stat().st_mtime
+                except Exception:
+                    continue
+                if mtime > latest_mtime:
+                    latest_mtime = mtime
+                    latest = path
+
+        if latest is None:
+            return None
+
+        import json
+
+        try:
+            data = json.loads(latest.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        # 兼容几种可能的键名
+        for key in ("conversation_state", "state", "summary", "result"):
+            value = data.get(key)
+            if isinstance(value, dict):
+                return value
+        return data if any(key in data for key in ("topics", "background", "progress", "pending", "agreements")) else None
+
+    async def _safe_rebuild_vectors(self, key: str = "") -> None:
+        """后台重建向量，失败只记日志。"""
+
+        targets = [key] if key else list(self._vectors)
+        for scope in targets:
+            manager = self._vectors.get(scope)
+            if manager is None:
+                continue
+            try:
+                result = await manager.rebuild()
+                if not result.get("ok"):
+                    self._log_debug(f"向量重建未完成[{scope}]: {result}")
+            except Exception as exc:
+                self._log_debug(f"向量重建异常[{scope}]: {exc}")
+
+    async def _bootstrap_vectors(self) -> None:
+        """启动时按需补齐向量。"""
+
+        if self._embedding is None or not self._embedding.ready:
+            return
+        await self._safe_rebuild_vectors()
+
+    # ══════════════════════════════════════════════════════════
+    # 合规检测
+    # ══════════════════════════════════════════════════════════
+
+    async def _run_preflight(self) -> None:
+        """检测主程序黑话/表达学习是否仍对白名单私聊开启。"""
+
+        cfg = self._cfg
+        if cfg is None:
+            return
+
+        scopes = self._allowed_scopes()
+        if not scopes:
+            return
+
+        try:
+            jargon_section = await self.ctx.config.get("jargon", {})
+        except Exception:
+            jargon_section = {}
+        try:
+            expression_section = await self.ctx.config.get("expression", {})
+        except Exception:
+            expression_section = {}
+
+        merged_conflicts: List[Any] = []
+        blocked_any = False
+        for platform, user_id in scopes:
+            result = check_conflicts(
+                jargon_section,
+                expression_section,
+                platform,
+                user_id,
+                cfg.preflight.check_jargon,
+                cfg.preflight.check_expression,
+            )
+            merged_conflicts.extend(result.conflicts)
+            if should_block(result, cfg.preflight.mode):
+                blocked_any = True
+
+        from engrave_core.preflight import PreflightResult
+
+        aggregate = PreflightResult(
+            ok=not merged_conflicts,
+            conflicts=merged_conflicts,
+            checked=True,
+        )
+        self._state.last_preflight_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._preflight_result = aggregate
+
+        self._state.blocked_reason = (
+            "检测到黑话学习仍开启（preflight.mode = block）" if blocked_any else ""
+        )
+
+        if merged_conflicts:
+            now = time.time()
+            interval = max(1, int(cfg.preflight.remind_interval_hours)) * 3600
+            if now - self._state.last_remind_at >= interval:
+                self._state.last_remind_at = now
+                paths = "；".join(conflict.path for conflict in merged_conflicts)
+                self._log_warning(
+                    "建议关闭主程序自带的黑话/表达学习，否则会与本插件互相污染：" + paths
+                )
+            if blocked_any:
+                self._log_warning("学习管线已按 block 模式暂停；已有刻印的召回不受影响")
+
+    # ══════════════════════════════════════════════════════════
+    # Tool
+    # ══════════════════════════════════════════════════════════
+
+    @Tool(
+        "engrave_lookup",
+        description="查询私聊记忆中已刻印的事实（含原话与时间）",
+        parameters=[
+            ToolParameterInfo(
+                name="query",
+                param_type=ToolParamType.STRING,
+                description="要查询的关键词或问题",
+                required=True,
+            )
+        ],
+        chat_scope="private",
+    )
+    async def tool_engrave_lookup(self, query: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """按关键词检索刻印条目。"""
+
+        recaller = self._active_recaller()
+        if not self._enabled() or recaller is None:
+            return {"success": False, "content": "插件未启用"}
+
+        hits = await recaller.search(str(query or ""))
+        if not hits:
+            return {"success": True, "content": "没有找到相关的已刻印记忆。"}
+
+        lines = []
+        for hit in hits:
+            item = hit.item
+            date = (item.first_seen or "")[:10]
+            lines.append(f"- {item.title}：{item.canonical}" + (f"（{date}）" if date else ""))
+            if item.verbatim:
+                lines.append(f"  原话：「{item.verbatim}」")
+        return {"success": True, "content": "\n".join(lines)}
+
+    @Tool(
+        "engrave_pin",
+        description="把一条已刻印记忆标记为不可撤回（depth 5），永久保留",
+        parameters=[
+            ToolParameterInfo(
+                name="title",
+                param_type=ToolParamType.STRING,
+                description="要标记的刻印标题或关键词",
+                required=True,
+            )
+        ],
+        chat_scope="private",
+    )
+    async def tool_engrave_pin(self, title: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """把匹配到的条目提到 depth 5。"""
+
+        if not self._enabled() or self._store is None:
+            return {"success": False, "content": "插件未启用"}
+        if self._cfg is not None and not self._cfg.engrave.pin.enabled:
+            return {
+                "success": False,
+                "content": "不可撤回刻印已在插件配置中关闭（engrave.pin.enabled = false），最高只能到 depth 4。",
+            }
+
+        recaller = self._active_recaller()
+        if recaller is None:
+            return {"success": False, "content": "召回模块未就绪"}
+
+        hits = await recaller.search(str(title or ""))
+        if not hits:
+            return {"success": False, "content": "没有找到匹配的刻印记忆，无法标记。"}
+
+        item = hits[0].item
+        item.depth = 5
+        await self._store.upsert(item)
+
+        pin_count = sum(1 for entry in self._store.all_items() if entry.active and entry.depth >= 5)
+        threshold = int(self._cfg.engrave.pin.warn_threshold) if self._cfg else 20
+        reminder = ""
+        if pin_count > threshold:
+            reminder = f"\n提示：已有 {pin_count} 条不可撤回刻印，建议定期清理。"
+
+        return {"success": True, "content": f"已标记「{item.title}」为不可撤回刻印。{reminder}"}
+
+    @Tool(
+        "engrave_forget",
+        description="忘记一条已刻印的记忆（软删除，可从备份恢复）",
+        parameters=[
+            ToolParameterInfo(
+                name="title",
+                param_type=ToolParamType.STRING,
+                description="要忘记的刻印标题或关键词",
+                required=True,
+            )
+        ],
+        chat_scope="private",
+    )
+    async def tool_engrave_forget(self, title: str = "", **kwargs: Any) -> Dict[str, Any]:
+        """软删除匹配到的条目。"""
+
+        recaller = self._active_recaller()
+        if not self._enabled() or self._store is None or recaller is None:
+            return {"success": False, "content": "插件未启用"}
+
+        hits = await recaller.search(str(title or ""))
+        if not hits:
+            return {"success": False, "content": "没有找到匹配的刻印记忆。"}
+
+        item = hits[0].item
+        await self._store.set_status(item.id, "deleted")
+        return {"success": True, "content": f"已忘记「{item.title}」，原分片已备份。"}
+
+    # ══════════════════════════════════════════════════════════
+    # WebUI API
+    # ══════════════════════════════════════════════════════════
+
+    @API("webui_status", description="插件运行状态与合规检测结果", version="1")
+    async def api_status(self) -> Dict[str, Any]:
+        """返回顶部概览所需的全部状态。"""
+
+        cfg = self._cfg
+        stats = self._store.stats() if self._store else {}
+        preflight = getattr(self, "_preflight_result", None)
+        vector_summary: Dict[str, Any] = {}
+        for key, manager in self._vectors.items():
+            vector_summary[key] = manager.index.summary()
+        return {
+            "enabled": bool(cfg.plugin.enabled) if cfg else False,
+            "scope": self._store.scope_key if self._store else ", ".join(self._stores),
+            "stats": stats,
+            "embedding": self._embedding.describe() if self._embedding else {"ready": False},
+            "llm": self._llm.describe() if self._llm else {"ready": False},
+            "vector": vector_summary,
+            "preflight": preflight.as_dict() if preflight else {"checked": False},
+            "runtime": {
+                "learned_cycles": self._state.learned_cycles,
+                "learned_items": self._state.learned_items,
+                "recall_calls": self._state.recall_calls,
+                "recall_hits": self._state.recall_hits,
+                "last_learn_at": self._state.last_learn_at,
+                "last_learn_error": self._state.last_learn_error,
+                "last_preflight_at": self._state.last_preflight_at,
+                "blocked_reason": self._state.blocked_reason,
+                "pending_messages": len(self._pending_messages),
+            },
+            "pin": {
+                "enabled": bool(cfg.engrave.pin.enabled) if cfg else True,
+                "count": int(stats.get("pin_count", 0)),
+                "warn_threshold": int(cfg.engrave.pin.warn_threshold) if cfg else 20,
+                "need_cleanup": bool(cfg) and int(stats.get("pin_count", 0)) > int(cfg.engrave.pin.warn_threshold),
+            },
+            "endpoints": {
+                "llm_base_url": cfg.learning.llm.base_url if cfg else "",
+                "llm_key": mask_key(cfg.learning.llm.api_key) if cfg else "",
+                "embedding_base_url": cfg.embedding.base_url if cfg else "",
+                "embedding_key": mask_key(cfg.embedding.api_key) if cfg else "",
+            },
+            # ── 供 WebUI 直接展示的结论型字段，避免前端自己推断 ──
+            "verdict": self._build_verdict(preflight, stats),
+        }
+
+    def _build_verdict(self, preflight: Any, stats: Dict[str, Any]) -> Dict[str, Any]:
+        """把零散状态归纳成「能不能用、缺什么」的结论。
+
+        WebUI 的提示区直接读这里，省得把判断逻辑散落在前端。
+        """
+
+        cfg = self._cfg
+        if cfg is None:
+            return {
+                "level": "warn",
+                "headline": "配置尚未加载",
+                "reason": "插件配置未被读取，请检查 config.toml 是否存在且格式正确。",
+            }
+
+        if not cfg.plugin.enabled:
+            return {
+                "level": "info",
+                "headline": "插件已安装但未启用",
+                "reason": "在 config.toml 中把 plugin.enabled 改为 true 后重载插件即可开始工作。",
+            }
+
+        if not self._stores:
+            return {
+                "level": "warn",
+                "headline": "没有可用的私聊作用域",
+                "reason": "scope.allow_users 为空且 fail_closed=true，插件不会学习或召回任何私聊。",
+            }
+
+        blocked = self._state.blocked_reason
+        if blocked:
+            return {
+                "level": "danger",
+                "headline": "学习管线已暂停",
+                "reason": blocked + "。已有刻印的召回不受影响。",
+            }
+
+        jargon = getattr(preflight, "jargon_conflicts", []) if preflight is not None else []
+        if jargon:
+            return {
+                "level": "danger",
+                "headline": "建议先关闭主程序黑话学习",
+                "reason": (
+                    "主程序的 jargon.learning_list 仍对本私聊开启，会与本插件的记忆互相污染。"
+                    "请在 config/bot_config.toml 中把对应条目的 learn 与 use 改为 false。"
+                ),
+            }
+
+        embedding_ready = bool(self._embedding and self._embedding.ready)
+        llm_ready = bool(self._llm and self._llm.ready)
+        if not embedding_ready and not llm_ready:
+            return {
+                "level": "warn",
+                "headline": "两个模型都未配置",
+                "reason": (
+                    "嵌入与学习用 LLM 都留空：插件不会学习新记忆，"
+                    "但已有刻印仍可召回（走关键词检索）。"
+                ),
+            }
+        if not llm_ready:
+            return {
+                "level": "warn",
+                "headline": "学习用 LLM 未配置",
+                "reason": "不会产生新刻印；已有记忆仍可召回。填好 learning.llm 后即可开始学习。",
+            }
+        if not embedding_ready:
+            return {
+                "level": "info",
+                "headline": "嵌入模型未配置，语义检索已降级",
+                "reason": "召回会退化为关键词匹配，功能可用但不够精准。填好 embedding 后可自动升级。",
+            }
+
+        total = int(stats.get("active", 0))
+        if total == 0:
+            return {
+                "level": "info",
+                "headline": "配置齐全，等待第一批记忆",
+                "reason": (
+                    "满足节流条件后会自动从摘要中提炼事实。"
+                    "也可在私聊里直接让 bot「记住」某件事。"
+                ),
+            }
+
+        return {
+            "level": "ok",
+            "headline": "运行正常",
+            "reason": f"当前已刻印 {total} 条记忆，语义检索可用。",
+        }
+
+    @API("webui_list", description="列出刻印条目", version="1")
+    async def api_list(self, limit: int = 100, status: str = "active") -> Dict[str, Any]:
+        """按状态列出刻印条目。"""
+
+        store = self._store
+        if store is None:
+            return {"items": [], "total": 0}
+
+        items = store.all_items()
+        if status and status != "all":
+            items = [item for item in items if item.status == status]
+        items.sort(key=lambda item: (item.depth, item.last_seen), reverse=True)
+        sliced = items[: max(1, int(limit))]
+        return {
+            "items": [item.to_dict() for item in sliced],
+            "total": len(items),
+        }
+
+    @API("webui_search", description="按关键词检索刻印", version="1")
+    async def api_search(self, query: str = "", limit: int = 10) -> Dict[str, Any]:
+        """检索并返回命中的条目与得分。"""
+
+        recaller = self._active_recaller()
+        if recaller is None:
+            return {"hits": []}
+        hits = await recaller.search(str(query or ""))
+        return {
+            "hits": [
+                {
+                    "score": round(hit.score, 4),
+                    "path": hit.path,
+                    "item": hit.item.to_dict(),
+                }
+                for hit in hits[: max(1, int(limit))]
+            ]
+        }
+
+    @API("webui_health", description="测试嵌入与 LLM 连通性", version="1")
+    async def api_health(self) -> Dict[str, Any]:
+        """对嵌入与 LLM 各发一次探针请求。"""
+
+        result: Dict[str, Any] = {"embedding": {}, "llm": {}}
+        if self._embedding is not None:
+            result["embedding"] = await self._embedding.health_check()
+        if self._llm is not None:
+            if not self._llm.ready:
+                result["llm"] = {"ok": False, "error": "未配置"}
+            else:
+                reply = await self._llm.complete("你是一个连通性测试助手。", "回复 OK 两个字母。")
+                result["llm"] = {
+                    "ok": reply.ok,
+                    "error": reply.error,
+                    "latency_ms": round(reply.latency_ms, 1),
+                    "sample": reply.text[:50],
+                }
+        return result
+
+    @API("webui_rebuild_vectors", description="重建向量索引", version="1")
+    async def api_rebuild_vectors(self) -> Dict[str, Any]:
+        """触发全量向量重建。"""
+
+        if not self._vectors:
+            return {"ok": False, "error": "向量模块未就绪"}
+        result: Dict[str, Any] = {"ok": True, "scopes": {}}
+        for key, manager in self._vectors.items():
+            result["scopes"][key] = await manager.rebuild()
+        return result
+
+    @API("webui_diagnostics", description="诊断行：向量分片状态与模型配置", version="1")
+    async def api_diagnostics(self) -> Dict[str, Any]:
+        """返回诊断页所需的表格数据与提示。
+
+        WebUI 的表格只接受扁平数组，因此把嵌套状态摊平成 rows。
+        """
+
+        rows: List[Dict[str, Any]] = []
+        cfg = self._cfg
+
+        for key, manager in self._vectors.items():
+            summary = manager.index.summary()
+            if not summary:
+                rows.append(
+                    {
+                        "name": f"{key} / 向量",
+                        "state": "empty",
+                        "detail": "尚未构建向量索引，检索将走关键词降级",
+                        "value": "0",
+                    }
+                )
+            for kind, state in summary.items():
+                status = str(state.get("status") or "")
+                detail_map = {
+                    "ready": "语义检索可用",
+                    "missing": "向量文件不存在，将自动构建或走关键词检索",
+                    "stale": str(state.get("reason") or "模型或维度已变更，需重建"),
+                    "corrupt": str(state.get("reason") or "向量文件损坏，已自动降级为关键词检索"),
+                    "empty": "尚未构建",
+                }
+                rows.append(
+                    {
+                        "name": f"{key} / {kind}",
+                        "state": status,
+                        "detail": detail_map.get(status, str(state.get("reason") or "")),
+                        "value": str(state.get("count") or 0),
+                    }
+                )
+
+        if self._embedding is not None:
+            emb = self._embedding.describe()
+            rows.append(
+                {
+                    "name": "嵌入模型",
+                    "state": "ready" if emb.get("ready") else "missing",
+                    "detail": (
+                        f"{emb.get('model') or '未填写模型名'} @ {emb.get('url') or '未填写 base_url'}"
+                        if emb.get("ready")
+                        else "未配置：语义检索不可用，插件自动使用关键词检索（功能不受影响）"
+                    ),
+                    "value": str(emb.get("dimension") or 0),
+                }
+            )
+
+        if self._llm is not None:
+            llm = self._llm.describe()
+            rows.append(
+                {
+                    "name": "学习用 LLM",
+                    "state": "ready" if llm.get("ready") else "missing",
+                    "detail": (
+                        f"{llm.get('model')} @ {llm.get('url')}"
+                        if llm.get("ready")
+                        else "未配置：学习管线不会启动，已有刻印仍可正常召回"
+                    ),
+                    "value": "0",
+                }
+            )
+
+        return {
+            "rows": rows,
+            "scope": self._store.scope_key if self._store else "",
+            "storage_dir": cfg.storage.dir if cfg else "",
+        }
+
+    @API("webui_disable_item", description="停用单条刻印（保留数据，不再召回）", version="1")
+    async def api_disable_item(self, item_id: str = "") -> Dict[str, Any]:
+        """把条目状态改为 disabled。"""
+
+        return await self._set_status_internal(item_id, "disabled")
+
+    @API("webui_enable_item", description="恢复单条刻印", version="1")
+    async def api_enable_item(self, item_id: str = "") -> Dict[str, Any]:
+        """把条目状态改回 active。"""
+
+        return await self._set_status_internal(item_id, "active")
+
+    @API("webui_delete_item", description="软删除单条刻印（可从备份恢复）", version="1")
+    async def api_delete_item(self, item_id: str = "") -> Dict[str, Any]:
+        """把条目状态改为 deleted。"""
+
+        return await self._set_status_internal(item_id, "deleted")
+
+    async def _set_status_internal(self, item_id: str, status: str) -> Dict[str, Any]:
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+        if not validate_item_id(str(item_id or "")):
+            return {"ok": False, "error": "非法的条目 ID"}
+        changed = await store.set_status(item_id, status)
+        return {"ok": changed, "status": status}
+
+    @API("webui_clear_confirmed", description="清空当前私聊全部刻印（已确认，自动备份）", version="1")
+    async def api_clear_confirmed(self) -> Dict[str, Any]:
+        """清空当前作用域。
+
+        与 ``webui_clear`` 的区别：不要求手动输入确认串，改由 WebUI 的
+        danger 操作确认对话框承担确认职责；清空前仍会自动备份。
+        """
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+        count = await store.clear_all()
+        return {"ok": True, "removed": count}
+
+    @API("webui_set_status", description="停用/启用/删除单条刻印", version="1")
+    async def api_set_status(self, item_id: str = "", status: str = "disabled") -> Dict[str, Any]:
+        """变更单条状态；status 支持 active/disabled/deleted。"""
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+        if not validate_item_id(item_id):
+            return {"ok": False, "error": "非法的条目 ID"}
+        if status not in ("active", "disabled", "deleted", "retracted"):
+            return {"ok": False, "error": "不支持的状态"}
+        changed = await store.set_status(item_id, status)
+        return {"ok": changed}
+
+    @API("webui_hard_delete", description="永久删除单条刻印（先备份）", version="1")
+    async def api_hard_delete(self, item_id: str = "") -> Dict[str, Any]:
+        """硬删除一条刻印。"""
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+        if not validate_item_id(item_id):
+            return {"ok": False, "error": "非法的条目 ID"}
+        return {"ok": await store.hard_delete(item_id)}
+
+    @API("webui_clear", description="清空当前私聊的全部刻印（先备份）", version="1")
+    async def api_clear(self, confirm: str = "") -> Dict[str, Any]:
+        """清空当前作用域；需传 confirm=对象 ID 才执行。"""
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+        expected = store.scope_key.split(":")[-1]
+        if str(confirm).strip() != expected:
+            return {"ok": False, "error": f"确认失败：请在 confirm 中填写 {expected}"}
+        count = await store.clear_all()
+        return {"ok": True, "removed": count}
+
+    # ══════════════════════════════════════════════════════════
+    # 内部工具
+    # ══════════════════════════════════════════════════════════
+
+    def _enabled(self) -> bool:
+        """插件是否处于可运行状态。"""
+
+        return bool(self._cfg and self._cfg.plugin.enabled and self._stores)
+
+    @staticmethod
+    def _query_embed_budget(cfg: EngraveConfig) -> int:
+        """给查询嵌入分配的毫秒预算。
+
+        总召回预算的六成留给嵌入，其余留给向量点积与渲染；
+        至少 60ms，否则首次查询几乎必然超时。
+        """
+
+        total = max(50, int(cfg.recall.timeout_ms))
+        return max(60, int(total * 0.6))
+
+    def _active_recaller(self) -> Optional[Recaller]:
+        """返回当前可用的召回器。
+
+        单作用域时直接返回；多作用域时无法从工具调用参数安全判定用户，
+        退化为第一个作用域并在日志中提示（隔离仍由各库独立保证）。
+        """
+
+        if self._store is not None:
+            return self._recallers.get(self._store.scope_key)
+        if len(self._recallers) == 1:
+            return next(iter(self._recallers.values()))
+        return None
+
+    def _safe_config_data(self) -> Dict[str, Any]:
+        """安全读取配置字典。"""
+
+        try:
+            return dict(self.get_plugin_config_data())
+        except Exception:
+            return {}
+
+    def _primary_scope(self) -> Optional[tuple[str, str]]:
+        """取第一个白名单私聊作为默认作用域。"""
+
+        scopes = self._allowed_scopes()
+        return scopes[0] if scopes else None
+
+    def _allowed_scopes(self) -> List[tuple[str, str]]:
+        """解析白名单为 (platform, user_id) 列表。
+
+        条目格式 ``platform:user_id``；非法条目直接跳过。
+        列表为空且 ``fail_closed=True`` 时返回空，插件不学习也不召回。
+        """
+
+        cfg = self._cfg
+        if cfg is None:
+            return []
+        scopes: List[tuple[str, str]] = []
+        for entry in cfg.scope.allow_users or []:
+            text = str(entry or "").strip()
+            if ":" not in text:
+                continue
+            platform, _, user_id = text.partition(":")
+            platform = platform.strip()
+            user_id = user_id.strip()
+            if platform and user_id:
+                scopes.append((platform, user_id))
+        return scopes
+
+    def _session_allowed(self, session_id: str) -> bool:
+        """确认本次回复会话属于白名单私聊。
+
+        会话 ID 无法直接映射到 user_id，因此退化为「作用域已建立且非群聊」判断，
+        真正的隔离由存储目录与消息 Hook 的白名单共同保证。
+        """
+
+        if self._store is None:
+            return False
+        return not str(session_id or "").startswith("qq_group")
+
+    def _resolve_root(self, configured: str) -> Path:
+        """把配置中的相对路径解析为实例内的绝对路径。"""
+
+        path = Path(str(configured or "data/plugins/private-deep-engrave"))
+        if path.is_absolute():
+            return path
+        try:
+            return self._instance_root() / path
+        except Exception:
+            return Path.cwd() / path
+
+    def _instance_root(self) -> Path:
+        """推断 MaiBot 实例根目录。
+
+        判定必须足够严格：``plugins/`` 目录下通常也有 ``data/`` 子目录
+        （适配器缓存等），若只检查 ``config`` 或 ``data`` 是否存在，
+        会把插件目录本身误判成实例根，导致记忆写进 ``plugins/data/``。
+
+        因此按强度依次判定：
+
+        1. 同时存在 ``config/bot_config.toml`` 与 ``data/`` —— 最可信；
+        2. 存在 ``config/bot_config.toml``；
+        3. 存在 ``config/model_config.toml``；
+        4. 回退到当前工作目录。
+
+        Returns:
+            Path: 实例根目录。
+        """
+
+        current = Path(__file__).resolve()
+        for parent in current.parents:
+            if (parent / "config" / "bot_config.toml").exists() and (parent / "data").exists():
+                return parent
+        for parent in current.parents:
+            if (parent / "config" / "bot_config.toml").exists():
+                return parent
+        for parent in current.parents:
+            if (parent / "config" / "model_config.toml").exists():
+                return parent
+        return Path.cwd()
+
+    def _spawn(self, coro: Any) -> None:
+        """安全地创建后台任务。
+
+        ``on_config_update`` 等回调是同步方法，可能在无运行中事件循环时被调用
+        （例如单元测试或 Host 的非异步路径），此时 ``create_task`` 会抛
+        ``RuntimeError``。这里做兜底：没有循环就把协程就地关闭，避免
+        "coroutine was never awaited" 告警。
+
+        Args:
+            coro: 待执行的协程对象。
+        """
+
+        try:
+            asyncio.get_running_loop().create_task(coro)
+        except RuntimeError:
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+
+    def _log_info(self, message: str) -> None:
+        try:
+            self.ctx.logger.info(f"[private-deep-engrave] {message}")
+        except Exception:
+            pass
+
+    def _log_warning(self, message: str) -> None:
+        try:
+            self.ctx.logger.warning(f"[private-deep-engrave] {message}")
+        except Exception:
+            pass
+
+    def _log_debug(self, message: str) -> None:
+        try:
+            self.ctx.logger.debug(f"[private-deep-engrave] {message}")
+        except Exception:
+            pass
+
+
+def create_plugin() -> PrivateDeepEngravePlugin:
+    """1.x 入口：返回插件实例。
+
+    0.x 宿主不会调用此函数（它靠 ``@register_plugin`` 装饰的类注册），
+    因此这里额外完成 legacy 侧的注册，使两种宿主都能加载同一份目录。
+    """
+
+    if not _SDK_AVAILABLE:
+        _register_legacy()
+    return PrivateDeepEngravePlugin()
+
+
+# ── 0.x 兼容入口 ────────────────────────────────────────────────
+_LEGACY_REGISTERED = False
+
+
+def _register_legacy() -> None:
+    """在 0.x 宿主中注册插件类。
+
+    仅当 ``src.plugin_system`` 可用时执行；注册失败只记日志，不影响 1.x。
+    """
+
+    global _LEGACY_REGISTERED
+    if _LEGACY_REGISTERED:
+        return
+
+    try:
+        from engrave_core.legacy_shim import register_legacy_plugin
+
+        register_legacy_plugin(__name__, _PLUGIN_DIR)
+        _LEGACY_REGISTERED = True
+    except Exception as exc:  # pragma: no cover - 仅 0.x
+        try:
+            __import__("logging").getLogger("private_deep_engrave").debug(
+                f"legacy 注册跳过（非 0.x 环境）: {exc}"
+            )
+        except Exception:
+            pass
+
+
+# 0.x 会用 spec_from_file_location 直接 exec 本模块，此时不会走到 create_plugin，
+# 因此模块级也尝试一次注册。
+if not _SDK_AVAILABLE:
+    _register_legacy()
