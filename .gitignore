@@ -1,0 +1,22 @@
+# 运行配置（含密钥，不要提交）
+config.toml
+
+# 运行期数据：记忆分片、向量、日志、备份
+data/
+logs/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 打包产物
+*.zip
+dist/
+build/
