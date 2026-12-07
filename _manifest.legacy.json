@@ -1,0 +1,61 @@
+{
+  "manifest_version": 1,
+  "name": "私聊深度刻印 (Private Deep Engrave)",
+  "version": "0.1.0",
+  "description": "只对白名单私聊生效：从 MaiBot 既有摘要中提炼可陈述事实并刻印为持久记忆。不学习人设与说话方式。",
+  "author": {
+    "name": "local",
+    "url": "https://github.com/MaiM-with-u"
+  },
+  "license": "GPL-v3.0-or-later",
+  "host_application": {
+    "min_version": "0.10.0",
+    "max_version": "0.12.99"
+  },
+  "homepage_url": "https://github.com/MaiM-with-u/maibot",
+  "repository_url": "https://github.com/MaiM-with-u/maibot",
+  "keywords": [
+    "memory",
+    "engrave",
+    "private",
+    "summary"
+  ],
+  "categories": [
+    "Memory"
+  ],
+  "default_locale": "zh-CN",
+  "locales_path": "_locales",
+  "plugin_info": {
+    "is_built_in": false,
+    "plugin_type": "extension",
+    "components": [
+      {
+        "type": "tool",
+        "name": "engrave_lookup",
+        "description": "查询已刻印的事实"
+      },
+      {
+        "type": "tool",
+        "name": "engrave_pin",
+        "description": "标记为不可撤回"
+      },
+      {
+        "type": "tool",
+        "name": "engrave_forget",
+        "description": "软删除记忆"
+      },
+      {
+        "type": "event_handler",
+        "name": "engrave_message_collector",
+        "description": "采集私聊消息用于学习"
+      }
+    ],
+    "features": [
+      "从摘要提炼可陈述事实",
+      "深度刻印与不衰减保留",
+      "独立嵌入模型加速召回",
+      "嵌入不可用时降级为关键词检索"
+    ]
+  },
+  "id": "local.private-deep-engrave"
+}
