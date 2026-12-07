@@ -1,0 +1,478 @@
+{
+  "schema_version": 2,
+  "workspace_title": "私聊深度刻印",
+  "pages": [
+    {
+      "mode": "declarative",
+      "id": "overview",
+      "title": "总览与体检",
+      "description": "先看这里：插件是否可用、缺哪一步配置、模型是否连通。所有检查都在本机完成，不会发送聊天记录。",
+      "icon": "chart",
+      "poll_interval_seconds": 20,
+      "queries": {
+        "status": {
+          "api": "webui_status",
+          "version": "1"
+        },
+        "health": {
+          "api": "webui_health",
+          "version": "1"
+        },
+        "diag": {
+          "api": "webui_diagnostics",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "rebuild": {
+          "api": "webui_rebuild_vectors",
+          "version": "1"
+        }
+      },
+      "content": [
+        {
+          "type": "card",
+          "label": "结论",
+          "children": [
+            {
+              "type": "text",
+              "label": "当前状态",
+              "value": {
+                "scope": "query",
+                "source": "status",
+                "field": "verdict.headline"
+              }
+            },
+            {
+              "type": "text",
+              "value": {
+                "scope": "query",
+                "source": "status",
+                "field": "verdict.reason"
+              }
+            },
+            {
+              "type": "text",
+              "value": "这一栏是插件对你当前配置的自动判断，不是错误信息。出现黄色或红色时按提示补齐对应配置即可，插件不会因为缺配置而崩溃。"
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": 4,
+          "children": [
+            {
+              "type": "stat",
+              "label": "作用域",
+              "value": {
+                "scope": "query",
+                "source": "status",
+                "field": "scope"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "生效记忆",
+              "value": {
+                "scope": "query",
+                "source": "status",
+                "field": "stats.active"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "不可撤回",
+              "value": {
+                "scope": "query",
+                "source": "status",
+                "field": "pin.count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "待学习消息",
+              "value": {
+                "scope": "query",
+                "source": "status",
+                "field": "runtime.pending_messages"
+              }
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "使用前提：为什么要关掉主程序自带的黑话学习",
+          "default_open": false,
+          "children": [
+            {
+              "type": "text",
+              "value": "MaiBot 自带两套从聊天里学习的功能：黑话（jargon）与表达（expression）。它们学的是「怎么说」。"
+            },
+            {
+              "type": "text",
+              "value": "本插件学的是「记什么」——具体的人、物件、约定、偏好。两者同时开启时，黑话库里的群梗会随检索进入上下文，把角色带偏，也会污染刻印的事实。"
+            },
+            {
+              "type": "text",
+              "value": "插件的配置能力是只读的，无法替你改主程序配置，只能检测并提醒。请在 config/bot_config.toml 里，把 jargon.learning_list 中对应私聊的 learn 与 use 都改成 false。expression.learning_list 建议一并关闭。"
+            },
+            {
+              "type": "text",
+              "value": "检测到冲突时的行为由 preflight.mode 决定：warn 只提醒但照常运行；block 会暂停学习，已有记忆仍可召回。"
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "模型配置说明（两个模型都是插件独立配置）",
+          "default_open": false,
+          "children": [
+            {
+              "type": "text",
+              "value": "嵌入模型：负责把记忆和提问变成向量，用于快速找相关记忆。未配置时插件自动退化成关键词匹配——功能不会失效，只是不够精准。"
+            },
+            {
+              "type": "text",
+              "value": "学习用 LLM：负责从摘要里提炼可陈述的事实。未配置时不会产生新记忆，但已有记忆照常召回。"
+            },
+            {
+              "type": "text",
+              "value": "两者都写在插件的 config.toml 里，与主程序的 model_config.toml 完全无关，主程序换模型不会影响插件。"
+            },
+            {
+              "type": "text",
+              "value": "base_url 支持省略协议头、省略或包含 /v1、直接写完整端点等多种写法；api_key 支持 sk-xxx、Bearer xxx、x-api-key:xxx、api-key=xxx 等形式，插件会自动识别。"
+            },
+            {
+              "type": "text",
+              "value": "隐私提示：启用嵌入后，记忆文本会发送到你配置的第三方嵌入服务。请确认这符合你的预期。"
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "记忆深度是什么意思",
+          "default_open": false,
+          "children": [
+            {
+              "type": "text",
+              "value": "1 记录：首次提炼到，可能被淡忘。"
+            },
+            {
+              "type": "text",
+              "value": "2 记住：被再提起过一次，保留更久。"
+            },
+            {
+              "type": "text",
+              "value": "3 刻印：被反复提起，不再衰减，且会常驻注入上下文。"
+            },
+            {
+              "type": "text",
+              "value": "4 深深刻印：涉及关系、约定或你明确要求记住的事，优先级最高。"
+            },
+            {
+              "type": "text",
+              "value": "5 不可撤回：你手动 pin 的记忆，永久保留，不设上限。数量超过提醒阈值后建议定期清理，否则会挤占上下文预算。"
+            }
+          ]
+        },
+        {
+          "type": "tabs",
+          "children": [
+            {
+              "type": "stack",
+              "label": "连通性",
+              "children": [
+                {
+                  "type": "text",
+                  "value": "点下面的按钮会真的发一次请求，用于确认密钥与地址是否正确。这会产生极少量调用费用。"
+                },
+                {
+                  "type": "table",
+                  "value": {
+                    "scope": "query",
+                    "source": "diag",
+                    "field": "rows"
+                  },
+                  "columns": [
+                    {
+                      "field": "name",
+                      "label": "项目"
+                    },
+                    {
+                      "field": "state",
+                      "label": "状态"
+                    },
+                    {
+                      "field": "detail",
+                      "label": "说明"
+                    },
+                    {
+                      "field": "value",
+                      "label": "数量"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "stack",
+              "label": "运行统计",
+              "children": [
+                {
+                  "type": "text",
+                  "value": "学习次数指已完成的提炼轮次；召回次数指注入过记忆的回复轮次。数值为 0 通常是还没聊够节流阈值，或模型未配置。"
+                },
+                {
+                  "type": "text",
+                  "label": "累计学习轮次",
+                  "value": {
+                    "scope": "query",
+                    "source": "status",
+                    "field": "runtime.learned_cycles"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "累计新增或强化",
+                  "value": {
+                    "scope": "query",
+                    "source": "status",
+                    "field": "runtime.learned_items"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "最近一次学习",
+                  "value": {
+                    "scope": "query",
+                    "source": "status",
+                    "field": "runtime.last_learn_at"
+                  }
+                },
+                {
+                  "type": "text",
+                  "label": "最近一次错误",
+                  "value": {
+                    "scope": "query",
+                    "source": "status",
+                    "field": "runtime.last_learn_error"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "button",
+          "label": "重建向量索引",
+          "action": "rebuild",
+          "variant": "primary"
+        },
+        {
+          "type": "text",
+          "value": "什么时候需要重建：换了嵌入模型、改了向量维度、或诊断里出现 stale / corrupt。重建只重算向量，不会修改任何记忆内容。"
+        }
+      ]
+    },
+    {
+      "mode": "declarative",
+      "id": "items",
+      "title": "记忆清单",
+      "description": "查看 bot 具体记住了什么、有多牢。删除是软删除，原始分片会先备份到 backup 目录。",
+      "icon": "list",
+      "poll_interval_seconds": 30,
+      "queries": {
+        "items": {
+          "api": "webui_list",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "clear": {
+          "api": "webui_clear_confirmed",
+          "version": "1",
+          "confirmation": "确认清空当前私聊的全部刻印？清空前会自动备份到 backup 目录，但此操作无法在界面内撤销。"
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "value": "每条记忆都由三部分组成：标题（一句话索引）、内容（可陈述的事实）、原话（当时说过的原句，用于精确复述）。原话为空表示摘要里没有可直接引用的句子。"
+        },
+        {
+          "type": "table",
+          "value": {
+            "scope": "query",
+            "source": "items",
+            "field": "items"
+          },
+          "columns": [
+            {
+              "field": "title",
+              "label": "标题"
+            },
+            {
+              "field": "kind",
+              "label": "类型"
+            },
+            {
+              "field": "canonical",
+              "label": "内容"
+            },
+            {
+              "field": "verbatim",
+              "label": "原话"
+            },
+            {
+              "field": "depth",
+              "label": "深度"
+            },
+            {
+              "field": "evidence_count",
+              "label": "提及次数"
+            },
+            {
+              "field": "first_seen",
+              "label": "首次记住"
+            },
+            {
+              "field": "last_seen",
+              "label": "最近提及"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "value": "类型说明：person 人物、object 物件、promise 约定、preference 偏好、boundary 边界、habit 作息习惯、event 事件。"
+        },
+        {
+          "type": "collapsible",
+          "label": "清理建议",
+          "default_open": false,
+          "children": [
+            {
+              "type": "text",
+              "value": "不可撤回记忆不设条数上限，但每条都会占用常驻注入的上下文预算（默认不超过 12 条 / 1200 字符）。"
+            },
+            {
+              "type": "text",
+              "value": "超过提醒阈值后，建议把确实不再重要的条目改成停用或删除，而不是放任堆积。停用会保留数据但不再召回，删除会进备份可恢复。"
+            },
+            {
+              "type": "text",
+              "value": "如果想临时彻底关闭召回而不删除数据，把 config.toml 里的 recall.enabled 设为 false 即可。"
+            }
+          ]
+        },
+        {
+          "type": "button",
+          "label": "清空当前私聊全部刻印",
+          "action": "clear",
+          "variant": "danger"
+        }
+      ]
+    },
+    {
+      "mode": "declarative",
+      "id": "search",
+      "title": "召回测试",
+      "description": "输入一句话，看插件会召回哪些记忆、走的是哪条路径。用来验证「下次提起时能不能想起来」。",
+      "icon": "database",
+      "queries": {
+        "result": {
+          "api": "webui_search",
+          "version": "1",
+          "parameters": {
+            "limit": {
+              "type": "integer",
+              "required": false,
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        }
+      },
+      "actions": {
+        "run_search": {
+          "api": "webui_search",
+          "version": "1",
+          "parameters": {
+            "query": {
+              "type": "string",
+              "required": true,
+              "max_length": 4000
+            },
+            "limit": {
+              "type": "integer",
+              "required": false,
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        }
+      },
+      "content": [
+        {
+          "type": "grid",
+          "columns": 2,
+          "children": [
+            {
+              "type": "input",
+              "label": "要测试的句子",
+              "name": "query",
+              "value": "你还记得那枚戒指吗"
+            }
+          ]
+        },
+        {
+          "type": "button",
+          "label": "运行召回测试",
+          "action": "run_search",
+          "variant": "primary"
+        },
+        {
+          "type": "text",
+          "value": "召回按三档顺序尝试：先看别名是否直接命中（最快），再做向量语义匹配，最后退回关键词检索。命中路径会显示在结果里。"
+        },
+        {
+          "type": "table",
+          "value": {
+            "scope": "query",
+            "source": "result",
+            "field": "hits"
+          },
+          "columns": [
+            {
+              "field": "score",
+              "label": "得分"
+            },
+            {
+              "field": "path",
+              "label": "路径"
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "路径与得分怎么看",
+          "default_open": false,
+          "children": [
+            {
+              "type": "text",
+              "value": "alias：别名精确或子串命中，得分 1.0 或 0.85，最可靠。"
+            },
+            {
+              "type": "text",
+              "value": "vector：向量语义命中，得分是余弦相似度，高于阈值（默认 0.55）才会返回。"
+            },
+            {
+              "type": "text",
+              "value": "file：关键词降级命中，得分是词元重合度。出现这条说明嵌入没配置或调用失败，属正常降级。"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
