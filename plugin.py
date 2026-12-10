@@ -211,12 +211,13 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
                 query_timeout_ms=self._query_embed_budget(cfg),
             )
 
-        # 单用户时默认作用域就是它；多用户时召回需要按会话精确匹配，暂不猜测
+        # 单用户时可直接定位默认作用域；多用户时不存在「默认库」，
+        # 一切读写都必须按当前会话解析出的 scope_key 精确取库。
         self._store = next(iter(self._stores.values())) if len(self._stores) == 1 else None
         if len(self._stores) > 1:
-            self._log_warning(
-                f"检测到 {len(self._stores)} 个白名单私聊：学习按用户精确分库，"
-                "自动召回仅在第一阶段支持单用户，多用户时跳过自动注入以免串味"
+            self._log_info(
+                f"检测到 {len(self._stores)} 个白名单私聊：学习与召回均按各自的 "
+                "platform:user_id 分库处理，互不影响"
             )
 
         await self._run_preflight()
@@ -539,10 +540,14 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         return len(self._pending_messages) >= max(1, int(cfg.learning.batch_message_threshold))
 
     async def _run_learning_cycle(self) -> None:
-        """执行一轮学习：按作用域分组后各自抽取 → 闸门 → 合并。"""
+        """执行一轮学习：按作用域分组后各自抽取 → 闸门 → 合并。
+
+        不依赖单用户 ``_store``：白名单可以配置多个私聊，每个作用域用自己的
+        ``_stores[key]`` / ``_writers[key]`` 独立学习，互不影响。
+        """
 
         cfg = self._cfg
-        if cfg is None or self._learning is None or self._store is None:
+        if cfg is None or self._learning is None or not self._stores:
             return
 
         batch = self._pending_messages[:]
@@ -977,14 +982,16 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         """返回顶部概览所需的全部状态。"""
 
         cfg = self._cfg
-        stats = self._store.stats() if self._store else {}
+        ui_store = self._ui_store()
+        stats = ui_store.stats() if ui_store else {}
         preflight = getattr(self, "_preflight_result", None)
         vector_summary: Dict[str, Any] = {}
         for key, manager in self._vectors.items():
             vector_summary[key] = manager.index.summary()
         return {
             "enabled": bool(cfg.plugin.enabled) if cfg else False,
-            "scope": self._store.scope_key if self._store else ", ".join(self._stores),
+            "scope": ui_store.scope_key if ui_store else ", ".join(self._scopes_label()),
+            "scopes": self._ui_scopes(),
             "stats": stats,
             "embedding": self._embedding.describe() if self._embedding else {"ready": False},
             "llm": self._llm.describe() if self._llm else {"ready": False},
@@ -1111,7 +1118,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
     async def api_list(self, limit: int = 100, status: str = "active") -> Dict[str, Any]:
         """按状态列出刻印条目。"""
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"items": [], "total": 0}
 
@@ -1184,6 +1191,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
 
         rows: List[Dict[str, Any]] = []
         cfg = self._cfg
+        diag_store = self._ui_store()
 
         for key, manager in self._vectors.items():
             summary = manager.index.summary()
@@ -1246,7 +1254,8 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
 
         return {
             "rows": rows,
-            "scope": self._store.scope_key if self._store else "",
+            "scope": diag_store.scope_key if diag_store else "",
+            "scopes": self._ui_scopes(),
             "storage_dir": cfg.storage.dir if cfg else "",
         }
 
@@ -1269,7 +1278,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         return await self._set_status_internal(item_id, "deleted")
 
     async def _set_status_internal(self, item_id: str, status: str) -> Dict[str, Any]:
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
         if not validate_item_id(str(item_id or "")):
@@ -1286,7 +1295,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         附带大小、修改时间和条目数，方便用户判断哪一片可以清理。
         """
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"files": [], "dir": "", "error": "存储未就绪"}
 
@@ -1329,7 +1338,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         只允许读取插件数据目录内的 ``.toml``，拒绝任何越权路径。
         """
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
 
@@ -1363,7 +1372,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         删除前复制到 ``backup/`` 目录。
         """
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
 
@@ -1407,7 +1416,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
     async def api_pin_items(self) -> Dict[str, Any]:
         """返回所有 depth 5 的永久记忆清单。"""
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"items": [], "count": 0}
         items = [
@@ -1438,7 +1447,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         才执行，避免误删共同记忆；其余条目同样会先备份。
         """
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
         if not validate_item_id(str(item_id or "")):
@@ -1470,7 +1479,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         danger 操作确认对话框承担确认职责；清空前仍会自动备份。
         """
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
         count = await store.clear_all()
@@ -1480,7 +1489,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
     async def api_set_status(self, item_id: str = "", status: str = "disabled") -> Dict[str, Any]:
         """变更单条状态；status 支持 active/disabled/deleted。"""
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
         if not validate_item_id(item_id):
@@ -1494,7 +1503,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
     async def api_hard_delete(self, item_id: str = "") -> Dict[str, Any]:
         """硬删除一条刻印。"""
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
         if not validate_item_id(item_id):
@@ -1505,7 +1514,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
     async def api_clear(self, confirm: str = "") -> Dict[str, Any]:
         """清空当前作用域；需传 confirm=对象 ID 才执行。"""
 
-        store = self._store
+        store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
         expected = store.scope_key.split(":")[-1]
@@ -1535,17 +1544,48 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         return max(60, int(total * 0.6))
 
     def _active_recaller(self) -> Optional[Recaller]:
-        """返回当前可用的召回器。
+        """返回一个可用的召回器，仅用于单作用域场景的只读展示。
 
-        单作用域时直接返回；多作用域时无法从工具调用参数安全判定用户，
-        退化为第一个作用域并在日志中提示（隔离仍由各库独立保证）。
+        多作用域时不返回「随便挑一个」的结果——那会把别人的记忆展示给当前用户。
+        所有面向会话的读写都必须走 ``_resolve_scope()`` 后按 ``scope_key`` 精确取库。
         """
 
-        if self._store is not None:
-            return self._recallers.get(self._store.scope_key)
         if len(self._recallers) == 1:
             return next(iter(self._recallers.values()))
         return None
+
+    def _ui_store(self, scope: str = "") -> Optional[EngraveStore]:
+        """为 WebUI 选择目标库。
+
+        多白名单场景下 WebUI 调用方可能没有会话上下文，因此按以下顺序选取：
+        显式传入的 ``scope`` → 唯一库 → 首个库。仅用于管理面板展示与运维操作，
+        不影响会话内的召回/注入隔离（那部分始终按会话身份精确取库）。
+
+        Args:
+            scope: 可选的 ``platform:user_id``。
+
+        Returns:
+            Optional[EngraveStore]: 目标库；没有任何库时返回 None。
+        """
+
+        key = str(scope or "").strip()
+        if key and key in self._stores:
+            return self._stores[key]
+        if len(self._stores) == 1:
+            return next(iter(self._stores.values()))
+        if self._stores:
+            return next(iter(self._stores.values()))
+        return None
+
+    def _ui_scopes(self) -> List[str]:
+        """返回全部作用域键，供管理面板展示多库信息。"""
+
+        return sorted(self._stores.keys())
+
+    def _scopes_label(self) -> List[str]:
+        """作用域键的展示用别名（与 ``_ui_scopes`` 同源，便于日志与状态输出）。"""
+
+        return self._ui_scopes()
 
     def _safe_config_data(self) -> Dict[str, Any]:
         """安全读取配置字典。"""
