@@ -326,7 +326,7 @@ class LLMClient(_HttpMixin):
                 {"role": "user", "content": user},
             ],
             "temperature": float(self._section.temperature or 0.2),
-            "max_tokens": int(self._section.max_tokens or 2048),
+            "max_tokens": int(self._section.max_tokens or 8192),
             "stream": False,
         }
         result = await self._post_with_retry(payload)
@@ -335,13 +335,36 @@ class LLMClient(_HttpMixin):
 
         try:
             choices = result.raw.get("choices") or []
-            content = choices[0]["message"]["content"]
+            choice = choices[0]
+            content = choice["message"]["content"]
+            finish_reason = str(choice.get("finish_reason") or "")
         except Exception as exc:
             return LLMResult(ok=False, error=f"响应结构异常: {exc}", status=result.status)
 
+        text = str(content or "").strip()
+        if not text:
+            # 推理型模型会把 max_tokens 全用在 reasoning_content 上，
+            # 此时 HTTP 200、content 为空、finish_reason=length。
+            # 必须显式报错，否则上层会把「截断」误判成「没有可提炼内容」。
+            if finish_reason == "length":
+                return LLMResult(
+                    ok=False,
+                    error=f"输出被 max_tokens={int(self._section.max_tokens or 0)} 截断，正文为空；请调大 learning.llm.max_tokens",
+                    latency_ms=result.latency_ms,
+                    status=result.status,
+                    raw=result.raw,
+                )
+            return LLMResult(
+                ok=False,
+                error=f"模型返回空正文（finish_reason={finish_reason or 'unknown'}）",
+                latency_ms=result.latency_ms,
+                status=result.status,
+                raw=result.raw,
+            )
+
         return LLMResult(
             ok=True,
-            text=str(content or "").strip(),
+            text=text,
             latency_ms=result.latency_ms,
             status=result.status,
             raw=result.raw,
