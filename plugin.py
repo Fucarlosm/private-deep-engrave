@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -101,6 +101,11 @@ from engrave_core.preflight import check_conflicts, should_block  # noqa: E402
 from engrave_core.providers import EmbeddingClient, LLMClient  # noqa: E402
 from engrave_core.retrieval import VectorIndexManager  # noqa: E402
 from engrave_core.store import EngraveStore, validate_item_id  # noqa: E402
+from engrave_core.identity import (  # noqa: E402
+    ScopeResolver,
+    StreamIdentity,
+    compaction_dir_name,
+)
 
 
 @dataclass(slots=True)
@@ -117,6 +122,8 @@ class RuntimeState:
     last_preflight_at: str = ""
     last_remind_at: float = 0.0
     blocked_reason: str = ""
+    # 每个作用域已累积但尚未统合的批次数
+    pending_consolidation: Dict[str, int] = field(default_factory=dict)
 
 
 class PrivateDeepEngravePlugin(MaiBotPlugin):
@@ -139,9 +146,13 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         self._state = RuntimeState()
         # (scope_key, 消息载荷) 队列
         self._pending_messages: List[tuple[str, Dict[str, Any]]] = []
+        # 待统合的学习批次：{scope_key: [ {entries, source_ids}, ... ]}
+        self._pending_batches: Dict[str, List[Dict[str, Any]]] = {}
         self._worker: Optional[asyncio.Task] = None
         self._stopping = False
         self._preflight_result: Any = None
+        # 会话身份解析器：把 session_id 映射为可信的 platform/user_id
+        self._scope_resolver: Optional[ScopeResolver] = None
 
     # ══════════════════════════════════════════════════════════
     # 生命周期
@@ -160,6 +171,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
 
         self._embedding = EmbeddingClient(cfg.embedding)
         self._llm = LLMClient(cfg.learning.llm)
+        self._scope_resolver = ScopeResolver(getattr(self.ctx, "chat", None))
         self._learning = LearningPipeline(
             self._llm if cfg.learning.enabled else None,
             cfg.learning.min_confidence,
@@ -382,6 +394,10 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         """在模型请求前追加刻印上下文。
 
         整个召回受 ``recall.timeout_ms`` 约束，超时静默跳过。
+
+        安全前提：只向**白名单私聊**注入。session_id 本身不含身份，
+        必须回查宿主会话注册表确认 platform/user_id，无法确认时直接放弃注入，
+        宁可少注入也不能把 A 的记忆泄漏给 B。
         """
 
         if not self._enabled() or not self._cfg.recall.enabled:
@@ -390,11 +406,12 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             return {"action": "continue"}
 
         try:
-            if not self._session_allowed(str(kwargs.get("session_id") or "")):
+            identity = await self._resolve_scope(str(kwargs.get("session_id") or ""))
+            if identity is None:
                 return {"action": "continue"}
 
             block = await asyncio.wait_for(
-                self._build_recall_block(str(match_text or "")),
+                self._build_recall_block(str(match_text or ""), identity),
                 timeout=max(20, int(self._cfg.recall.timeout_ms)) / 1000.0,
             )
             if not block:
@@ -440,18 +457,24 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             "parts": [{"type": "text", "text": body}],
         }
 
-    async def _build_recall_block(self, query: str) -> str:
+    async def _build_recall_block(self, query: str, identity: StreamIdentity) -> str:
         """组装召回文本：按需命中优先，其次常驻条目。
 
-        仅单用户作用域时自动注入；多用户时无法从会话 ID 安全反推用户，
-        为避免串味直接跳过（Tool 仍可被动查询）。
+        Args:
+            query: 当前用户消息，用于按需检索。
+            identity: 已校验的会话身份，决定读取哪个记忆库。
+
+        Returns:
+            str: 待注入的文本；无内容时为空串。
         """
 
-        if self._store is None or self._cfg is None:
+        if self._cfg is None or identity is None:
             return ""
 
-        recaller = self._recallers.get(self._store.scope_key)
-        if recaller is None:
+        scope = identity.scope_key
+        store = self._stores.get(scope)
+        recaller = self._recallers.get(scope)
+        if store is None or recaller is None:
             return ""
 
         self._state.recall_calls += 1
@@ -463,7 +486,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         if hits:
             self._state.recall_hits += len(hits)
             blocks.append(render_hits(hits))
-            touch_access(self._store, [hit.item for hit in hits])
+            touch_access(store, [hit.item for hit in hits])
 
         resident_cfg = self._cfg.recall.resident
         if resident_cfg.enabled:
@@ -544,14 +567,50 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         store: EngraveStore,
         writer: MemoryWriter,
     ) -> None:
-        """对单个作用域执行一轮学习。"""
+        """对单个作用域执行一轮学习。
+
+        「降低写入频率」的实现：每次达到消息阈值只把材料**累积**到待处理池，
+        累计满 ``cfg.learning.consolidate_every`` 批后才真正调用 LLM 统合一次并落盘。
+        这样同样数量的对话只花 1/N 的 token，写入磁盘的次数也同步下降。
+        """
 
         source_ids = [entry["message_id"] for entry in entries if entry.get("message_id")]
 
+        # 先入池，不立刻调用模型
+        self._pending_batches.setdefault(key, []).append(
+            {
+                "entries": entries,
+                "source_ids": source_ids,
+            }
+        )
+
+        consolidate_every = max(1, int(getattr(cfg.learning, "consolidate_every", 10) or 10))
+        pending = self._pending_batches.get(key) or []
+        queued = len(pending)
+        self._state.pending_consolidation[key] = queued
+
+        if queued < consolidate_every:
+            self._log_debug(
+                f"学习累积[{key}]：{queued}/{consolidate_every} 批，攒满后统合写入以节省 token"
+            )
+            return
+
+        # 达到统合阈值：取走全部待处理批
+        batches = self._pending_batches.pop(key, [])
+        self._state.pending_consolidation[key] = 0
+        merged_entries: List[Dict[str, Any]] = []
+        merged_ids: List[str] = []
+        for item in batches:
+            merged_entries.extend(item.get("entries") or [])
+            merged_ids.extend(item.get("source_ids") or [])
+
         try:
-            summary = await self._collect_summary(entries)
+            summary = await self._collect_summary(merged_entries, key)
             if not summary:
                 self._state.last_learn_error = "未取得可用摘要"
+                self._log_warning(
+                    f"学习跳过[{key}]：未取得可用摘要（统合 {len(batches)} 批 / {len(merged_entries)} 条）"
+                )
                 return
 
             candidates, error = await self._learning.extract(  # type: ignore[union-attr]
@@ -559,15 +618,19 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             )
             if error:
                 self._state.last_learn_error = error
+                self._log_warning(f"学习跳过[{key}]：{error}")
                 return
 
             limited = candidates[: max(1, int(cfg.learning.max_write_per_cycle))]
             self._state.last_learn_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             if not limited:
                 self._state.last_learn_error = ""
+                self._log_info(
+                    f"统合完成[{key}]：{len(batches)} 批无可提炼事实（摘要 {len(summary)} 字）"
+                )
                 return
 
-            items = [candidate.to_item(source_ids) for candidate in limited]
+            items = [candidate.to_item(merged_ids) for candidate in limited]
             outcome = await writer.merge(items)
 
             self._state.learned_cycles += 1
@@ -578,25 +641,32 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
                 self._spawn(self._safe_rebuild_vectors(key))
 
             self._log_info(
-                f"学习完成[{key}]：新增 {outcome.created}、强化 {outcome.reinforced}、"
-                f"更新 {outcome.superseded}、跳过 {outcome.skipped}"
+                f"统合完成[{key}]：{len(batches)} 批并作一次，新增 {outcome.created}、"
+                f"强化 {outcome.reinforced}、更新 {outcome.superseded}、跳过 {outcome.skipped}"
             )
         except Exception as exc:
             self._state.last_learn_error = str(exc)
             self._log_warning(f"学习周期失败[{key}]: {exc}")
 
-    async def _collect_summary(self, batch: List[Dict[str, Any]]) -> str:
+    async def _collect_summary(self, batch: List[Dict[str, Any]], scope: str) -> str:
         """从 MaiBot 既有摘要中收集可抽取文本。
 
         优先读取 Maisaka 上下文压缩摘要；其次取本轮消息作为兜底材料。
         不调用摘要模型，不重复生成摘要。
+
+        Args:
+            batch: 该作用域待学习消息。
+            scope: 当前学习作用域（``platform:user_id``），用于**精确**定位摘要目录。
+
+        Returns:
+            str: 供抽取使用的摘要文本。
         """
 
         cfg = self._cfg
         if cfg is None:
             return ""
 
-        compaction = await self._read_compaction_summary()
+        compaction = await self._read_compaction_summary(scope)
         episodes = [entry["text"] for entry in batch[-12:] if entry.get("text")]
 
         if cfg.learning.source == "compaction":
@@ -605,12 +675,20 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             return build_summary_prompt(None, episodes)
         return build_summary_prompt(compaction, episodes)
 
-    async def _read_compaction_summary(self) -> Optional[Dict[str, Any]]:
-        """尝试读取最新的上下文压缩摘要文件。
+    async def _read_compaction_summary(self, scope: str) -> Optional[Dict[str, Any]]:
+        """读取**属于该作用域**的最新上下文压缩摘要。
 
-        MaiBot 将压缩摘要落在 ``data/<bot>/logs/maisaka_prompt/context_compaction``
-        或实例级 ``bots/*/logs/...``；这里做容错扫描，找不到就返回 None，
-        由消息兜底材料继续工作。
+        MaiBot 把摘要按会话分目录存放，目录名为
+        ``{platform}_{chat_type}_{id}``（如 ``qq_private_123456789``）。
+        必须按目录精确匹配：早期实现全局取 mtime 最新的文件，会把别人的私聊
+        甚至群聊摘要当成当前用户的事实来源，属于跨作用域泄漏，因此这里收紧为
+        只在该作用域自己的目录内选最新。
+
+        Args:
+            scope: 学习作用域（``platform:user_id``）。
+
+        Returns:
+            Optional[Dict[str, Any]]: 摘要状态字典；没有可用文件时返回 None。
         """
 
         try:
@@ -618,14 +696,23 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         except Exception:
             return None
 
+        dir_name = compaction_dir_name(scope)
+        if not dir_name:
+            return None
+
         latest: Optional[Path] = None
         latest_mtime = 0.0
         patterns = [
-            "bots/*/logs/maisaka_prompt/context_compaction/**/*.json",
-            "data/*/logs/maisaka_prompt/context_compaction/**/*.json",
+            f"bots/*/logs/maisaka_prompt/context_compaction/{dir_name}/*.json",
+            f"bots/*/logs/maisaka_prompt/context_compaction/{dir_name}/**/*.json",
+            f"data/*/logs/maisaka_prompt/context_compaction/{dir_name}/*.json",
+            f"data/*/logs/maisaka_prompt/context_compaction/{dir_name}/**/*.json",
         ]
         for pattern in patterns:
             for path in root.glob(pattern):
+                # 双保险：确认路径中确实带有该作用域目录
+                if dir_name not in path.parts:
+                    continue
                 try:
                     mtime = path.stat().st_mtime
                 except Exception:
@@ -758,11 +845,19 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         chat_scope="private",
     )
     async def tool_engrave_lookup(self, query: str = "", **kwargs: Any) -> Dict[str, Any]:
-        """按关键词检索刻印条目。"""
+        """按关键词检索刻印条目。
 
-        recaller = self._active_recaller()
-        if not self._enabled() or recaller is None:
+        只允许白名单私聊调用；作用域由宿主注册表回查确认，
+        不信任模型参数中的身份字段。
+        """
+
+        if not self._enabled():
             return {"success": False, "content": "插件未启用"}
+
+        identity = await self._resolve_scope_from_tool(kwargs)
+        recaller = self._recallers.get(identity.scope_key) if identity else None
+        if recaller is None:
+            return {"success": False, "content": "当前会话不在白名单内，拒绝访问记忆。"}
 
         hits = await recaller.search(str(query or ""))
         if not hits:
@@ -791,9 +886,12 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         chat_scope="private",
     )
     async def tool_engrave_pin(self, title: str = "", **kwargs: Any) -> Dict[str, Any]:
-        """把匹配到的条目提到 depth 5。"""
+        """把匹配到的条目提到 depth 5。
 
-        if not self._enabled() or self._store is None:
+        只允许白名单私聊调用，作用域经宿主注册表回查确认。
+        """
+
+        if not self._enabled():
             return {"success": False, "content": "插件未启用"}
         if self._cfg is not None and not self._cfg.engrave.pin.enabled:
             return {
@@ -801,9 +899,11 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
                 "content": "不可撤回刻印已在插件配置中关闭（engrave.pin.enabled = false），最高只能到 depth 4。",
             }
 
-        recaller = self._active_recaller()
-        if recaller is None:
-            return {"success": False, "content": "召回模块未就绪"}
+        identity = await self._resolve_scope_from_tool(kwargs)
+        store = self._stores.get(identity.scope_key) if identity else None
+        recaller = self._recallers.get(identity.scope_key) if identity else None
+        if store is None or recaller is None:
+            return {"success": False, "content": "当前会话不在白名单内，拒绝访问记忆。"}
 
         hits = await recaller.search(str(title or ""))
         if not hits:
@@ -811,9 +911,10 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
 
         item = hits[0].item
         item.depth = 5
-        await self._store.upsert(item)
+        item.was_pinned = True
+        await store.upsert(item)
 
-        pin_count = sum(1 for entry in self._store.all_items() if entry.active and entry.depth >= 5)
+        pin_count = sum(1 for entry in store.all_items() if entry.active and entry.depth >= 5)
         threshold = int(self._cfg.engrave.pin.warn_threshold) if self._cfg else 20
         reminder = ""
         if pin_count > threshold:
@@ -835,18 +936,36 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         chat_scope="private",
     )
     async def tool_engrave_forget(self, title: str = "", **kwargs: Any) -> Dict[str, Any]:
-        """软删除匹配到的条目。"""
+        """软删除匹配到的条目。
 
-        recaller = self._active_recaller()
-        if not self._enabled() or self._store is None or recaller is None:
+        只允许白名单私聊调用；永久记忆（depth 5）需要显式二次确认，
+        避免一句话把不可撤回的记忆删掉。
+        """
+
+        if not self._enabled():
             return {"success": False, "content": "插件未启用"}
+
+        identity = await self._resolve_scope_from_tool(kwargs)
+        store = self._stores.get(identity.scope_key) if identity else None
+        recaller = self._recallers.get(identity.scope_key) if identity else None
+        if store is None or recaller is None:
+            return {"success": False, "content": "当前会话不在白名单内，拒绝访问记忆。"}
 
         hits = await recaller.search(str(title or ""))
         if not hits:
             return {"success": False, "content": "没有找到匹配的刻印记忆。"}
 
         item = hits[0].item
-        await self._store.set_status(item.id, "deleted")
+        if item.depth >= 5:
+            return {
+                "success": False,
+                "content": (
+                    f"「{item.title}」是永久记忆（不可撤回），不能用忘记工具直接删除。"
+                    "请在插件 WebUI 的记忆清单中确认删除，或先用 engrave_unpin 取消永久标记。"
+                ),
+            }
+
+        await store.set_status(item.id, "deleted")
         return {"success": True, "content": f"已忘记「{item.title}」，原分片已备份。"}
 
     # ══════════════════════════════════════════════════════════
@@ -881,6 +1000,8 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
                 "last_preflight_at": self._state.last_preflight_at,
                 "blocked_reason": self._state.blocked_reason,
                 "pending_messages": len(self._pending_messages),
+                "pending_consolidation": dict(self._state.pending_consolidation),
+                "consolidate_every": int(cfg.learning.consolidate_every) if cfg else 10,
             },
             "pin": {
                 "enabled": bool(cfg.engrave.pin.enabled) if cfg else True,
@@ -1157,6 +1278,191 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         return {"ok": changed, "status": status}
 
     @API("webui_clear_confirmed", description="清空当前私聊全部刻印（已确认，自动备份）", version="1")
+    @API("webui_storage_files", description="列出存储目录中的 TOML 分片文件", version="1")
+    async def api_storage_files(self) -> Dict[str, Any]:
+        """列出当前作用域的存储文件，供用户直接检查与删除。
+
+        只暴露插件自己数据目录下的 ``.toml`` 与 ``.vec.json`` 文件，
+        附带大小、修改时间和条目数，方便用户判断哪一片可以清理。
+        """
+
+        store = self._store
+        if store is None:
+            return {"files": [], "dir": "", "error": "存储未就绪"}
+
+        directory = store.directory
+        rows: List[Dict[str, Any]] = []
+        if directory.exists():
+            for path in sorted(directory.rglob("*")):
+                if not path.is_file():
+                    continue
+                if path.suffix not in (".toml", ".json", ".bin"):
+                    continue
+                try:
+                    stat = path.stat()
+                except Exception:
+                    continue
+                relative = path.relative_to(directory).as_posix()
+                item_count = 0
+                if path.suffix == ".toml":
+                    item_count = _count_toml_items(path)
+                rows.append(
+                    {
+                        "path": relative,
+                        "size_kb": round(stat.st_size / 1024, 1),
+                        "modified": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "items": item_count,
+                        "kind": "记忆分片" if path.suffix == ".toml" else "向量索引",
+                    }
+                )
+
+        return {
+            "files": rows,
+            "dir": str(directory),
+            "total": len(rows),
+        }
+
+    @API("webui_read_toml", description="读取指定 TOML 分片的原始内容", version="1")
+    async def api_read_toml(self, path: str = "") -> Dict[str, Any]:
+        """读取某个分片文件的原文，便于用户核对内容。
+
+        只允许读取插件数据目录内的 ``.toml``，拒绝任何越权路径。
+        """
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+
+        target = _safe_resolve(store.directory, path)
+        if target is None:
+            return {"ok": False, "error": "非法的文件路径"}
+        if target.suffix != ".toml":
+            return {"ok": False, "error": "只允许查看 .toml 分片"}
+        if not target.exists():
+            return {"ok": False, "error": "文件不存在"}
+
+        try:
+            content = target.read_text(encoding="utf-8")
+        except Exception as exc:
+            return {"ok": False, "error": f"读取失败: {exc}"}
+        if len(content) > 200_000:
+            content = content[:200_000] + "\n…（内容过长已截断）"
+
+        return {
+            "ok": True,
+            "path": target.relative_to(store.directory).as_posix(),
+            "content": content,
+            "lines": content.count("\n") + 1,
+        }
+
+    @API("webui_delete_shard", description="删除一个分片文件（自动备份）", version="1")
+    async def api_delete_shard(self, path: str = "", confirm: str = "") -> Dict[str, Any]:
+        """删除整个分片文件。
+
+        危险操作：分片是该类型记忆的全部内容。要求 ``confirm`` 与文件名一致，
+        删除前复制到 ``backup/`` 目录。
+        """
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+
+        target = _safe_resolve(store.directory, path)
+        if target is None or target.suffix != ".toml":
+            return {"ok": False, "error": "非法的文件路径"}
+        if not target.exists():
+            return {"ok": False, "error": "文件不存在"}
+        if target.name == "manifest.toml":
+            return {"ok": False, "error": "manifest.toml 由插件维护，不能直接删除"}
+
+        if str(confirm).strip() != target.name:
+            return {
+                "ok": False,
+                "error": f"确认失败：请在 confirm 中填写文件名 {target.name}",
+            }
+
+        backup_dir = store.directory.parent.parent / "backup" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            import shutil as _shutil
+
+            _shutil.copy2(target, backup_dir / target.name)
+        except Exception as exc:
+            return {"ok": False, "error": f"备份失败，已取消删除: {exc}"}
+
+        try:
+            target.unlink()
+        except Exception as exc:
+            return {"ok": False, "error": f"删除失败: {exc}"}
+
+        # 删除后立即重载，让内存与磁盘一致
+        try:
+            await store.load()
+        except Exception:
+            pass
+
+        return {"ok": True, "removed": target.name, "backup": str(backup_dir)}
+
+    @API("webui_pin_items", description="列出永久记忆，供删除前警告使用", version="1")
+    async def api_pin_items(self) -> Dict[str, Any]:
+        """返回所有 depth 5 的永久记忆清单。"""
+
+        store = self._store
+        if store is None:
+            return {"items": [], "count": 0}
+        items = [
+            item
+            for item in store.all_items()
+            if item.active and (item.depth >= 5 or item.was_pinned)
+        ]
+        items.sort(key=lambda item: item.first_seen)
+        return {
+            "items": [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "kind": item.kind,
+                    "canonical": item.canonical,
+                    "first_seen": item.first_seen,
+                }
+                for item in items
+            ],
+            "count": len(items),
+        }
+
+    @API("webui_hard_delete_item", description="永久删除单条记忆（永久记忆需二次确认）", version="1")
+    async def api_hard_delete_item(self, item_id: str = "", confirm: str = "") -> Dict[str, Any]:
+        """永久删除单条记忆。
+
+        若该条目是永久记忆（depth 5 或曾 pin），必须让 ``confirm`` 等于条目 ID
+        才执行，避免误删共同记忆；其余条目同样会先备份。
+        """
+
+        store = self._store
+        if store is None:
+            return {"ok": False, "error": "存储未就绪"}
+        if not validate_item_id(str(item_id or "")):
+            return {"ok": False, "error": "非法的条目 ID"}
+
+        item = store.get(item_id)
+        if item is None:
+            return {"ok": False, "error": "条目不存在"}
+
+        is_permanent = item.depth >= 5 or item.was_pinned
+        if is_permanent and str(confirm).strip() != item_id:
+            return {
+                "ok": False,
+                "permanent": True,
+                "error": (
+                    f"「{item.title}」是永久记忆。永久删除不可撤销，"
+                    f"请在 confirm 中再次输入条目 ID 以确认。"
+                ),
+            }
+
+        removed = await store.hard_delete(item_id)
+        return {"ok": removed, "permanent": is_permanent}
+
+    @API("webui_clear_confirmed", description="清空当前私聊全部刻印（已确认，自动备份）", version="1")
     async def api_clear_confirmed(self) -> Dict[str, Any]:
         """清空当前作用域。
 
@@ -1277,16 +1583,49 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
                 scopes.append((platform, user_id))
         return scopes
 
-    def _session_allowed(self, session_id: str) -> bool:
-        """确认本次回复会话属于白名单私聊。
+    async def _resolve_scope(self, session_id: str) -> Optional[StreamIdentity]:
+        """解析并校验 session_id 是否属于白名单私聊。
 
-        会话 ID 无法直接映射到 user_id，因此退化为「作用域已建立且非群聊」判断，
-        真正的隔离由存储目录与消息 Hook 的白名单共同保证。
+        绝不根据 session_id 前缀猜测身份：必须回查宿主会话注册表。
+        解析失败、是群聊、或不在白名单内时一律返回 None（fail-closed）。
+
+        Args:
+            session_id: 宿主给出的会话 ID。
+
+        Returns:
+            Optional[StreamIdentity]: 校验通过的身份，否则 None。
         """
 
-        if self._store is None:
-            return False
-        return not str(session_id or "").startswith("qq_group")
+        cfg = self._cfg
+        if cfg is None or self._scope_resolver is None:
+            return None
+        allowed = [f"{p}:{u}" for p, u in self._allowed_scopes()]
+        if not allowed:
+            return None
+        return await self._scope_resolver.resolve_allowed(session_id, allowed)
+
+    async def _resolve_scope_from_tool(
+        self, args: Dict[str, Any]
+    ) -> Optional[StreamIdentity]:
+        """从工具参数解析并校验作用域。
+
+        工具参数由模型构造，其中 ``user_id`` 不可信；只把 ``stream_id`` 当索引，
+        再用宿主注册表中的身份做判定。
+
+        Args:
+            args: 工具收到的原始参数。
+
+        Returns:
+            Optional[StreamIdentity]: 校验通过的身份，否则 None。
+        """
+
+        cfg = self._cfg
+        if cfg is None or self._scope_resolver is None:
+            return None
+        allowed = [f"{p}:{u}" for p, u in self._allowed_scopes()]
+        if not allowed:
+            return None
+        return await self._scope_resolver.resolve_from_tool_args(args, allowed)
 
     def _resolve_root(self, configured: str) -> Path:
         """把配置中的相对路径解析为实例内的绝对路径。"""
@@ -1365,6 +1704,44 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             self.ctx.logger.debug(f"[private-deep-engrave] {message}")
         except Exception:
             pass
+
+
+def _safe_resolve(base: Path, relative: str) -> Optional[Path]:
+    """在基准目录内安全解析相对路径，拒绝越权。
+
+    Args:
+        base: 允许访问的根目录。
+        relative: 用户提供的相对路径。
+
+    Returns:
+        Optional[Path]: 合法时返回绝对路径，否则 None。
+    """
+
+    text = str(relative or "").strip()
+    if not text:
+        return None
+    try:
+        candidate = (base / text).resolve()
+        root = base.resolve()
+    except Exception:
+        return None
+    if candidate == root or root not in candidate.parents:
+        return None
+    return candidate
+
+
+def _count_toml_items(path: Path) -> int:
+    """统计 TOML 分片中的条目数量。"""
+
+    try:
+        import tomllib
+
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+        items = data.get("item")
+        return len(items) if isinstance(items, list) else 0
+    except Exception:
+        return 0
 
 
 def create_plugin() -> PrivateDeepEngravePlugin:
