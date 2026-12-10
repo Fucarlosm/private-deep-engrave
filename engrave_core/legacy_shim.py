@@ -320,10 +320,73 @@ class LegacyEngine:
                 self._log.warning(f"[private-deep-engrave] 学习失败[{key}]: {exc}")
 
     # ── 查询 ────────────────────────────────────────────────────
-    async def lookup(self, query: str) -> str:
-        recaller = self._any_recaller()
-        if recaller is None:
-            return "插件未启用或尚未初始化完成。"
+    def _resolve_stream_scope(self, chat_stream: Any) -> Optional[str]:
+        """从 0.x 的 ChatStream 解析并校验当前会话作用域。
+
+        0.x 工具构造时会注入 ``chat_stream``，其中带 ``platform``、
+        ``user_info.user_id`` 与 ``group_info``，这是该会话的可信身份来源。
+
+        绝不回退到「首个白名单库」：多白名单下那等于开放跨用户访问，
+        是本次审核指出的阻断项，因此无法确认身份时一律拒绝。
+
+        Args:
+            chat_stream: 宿主注入的聊天流对象；可能为 None。
+
+        Returns:
+            Optional[str]: 命中白名单私聊时返回 ``platform:user_id``，否则 None。
+        """
+
+        if chat_stream is None or self._cfg is None:
+            return None
+
+        # 群聊一律拒绝（group_info 存在且带 group_id）
+        group_info = getattr(chat_stream, "group_info", None)
+        if group_info is not None and getattr(group_info, "group_id", None):
+            return None
+
+        platform = str(getattr(chat_stream, "platform", "") or "").strip()
+        user_info = getattr(chat_stream, "user_info", None)
+        user_id = str(getattr(user_info, "user_id", "") or "").strip()
+
+        if not user_id:
+            # 兜底：stream_id 形如 qq_private_123456789
+            stream_id = str(getattr(chat_stream, "stream_id", "") or "")
+            parts = stream_id.split("_")
+            if len(parts) >= 3 and parts[-2] == "private":
+                platform = platform or parts[0]
+                user_id = parts[-1]
+
+        if not platform or not user_id:
+            return None
+
+        key = scope_key(platform, user_id)
+        if key not in self._recallers or key not in self._stores:
+            return None
+        allowed = {str(c).strip() for c in (self._cfg.scope.allow_users or []) if str(c).strip()}
+        return key if key in allowed else None
+
+    def _scope_callable(
+        self, chat_stream: Any
+    ) -> Optional[Tuple[str, EngraveStore, Recaller]]:
+        """解析作用域并返回 (key, store, recaller)；无法确认时返回 None。"""
+
+        key = self._resolve_stream_scope(chat_stream)
+        if key is None:
+            return None
+        store = self._stores.get(key)
+        recaller = self._recallers.get(key)
+        if store is None or recaller is None:
+            return None
+        return key, store, recaller
+
+    async def lookup(self, query: str, chat_stream: Any = None) -> str:
+        """查询当前会话作用域内的记忆；身份无法确认时拒绝。"""
+
+        resolved = self._scope_callable(chat_stream)
+        if resolved is None:
+            return "当前会话不在白名单内或身份无法确认，拒绝访问记忆。"
+        _, _, recaller = resolved
+
         hits = await recaller.search(str(query or ""))
         if not hits:
             return "没有找到相关的已刻印记忆。"
@@ -336,21 +399,24 @@ class LegacyEngine:
                 lines.append(f"  原话：「{item.verbatim}」")
         return "\n".join(lines)
 
-    async def pin(self, title: str) -> str:
+    async def pin(self, title: str, chat_stream: Any = None) -> str:
+        """把当前作用域内的记忆标记为永久；身份无法确认时拒绝。"""
+
         if not self._cfg.engrave.pin.enabled:
             return "不可撤回刻印已在配置中关闭（engrave.pin.enabled = false），最高只能到 depth 4。"
-        recaller = self._any_recaller()
-        if recaller is None:
-            return "插件未启用或尚未初始化完成。"
+
+        resolved = self._scope_callable(chat_stream)
+        if resolved is None:
+            return "当前会话不在白名单内或身份无法确认，拒绝访问记忆。"
+        _, store, recaller = resolved
+
         hits = await recaller.search(str(title or ""))
         if not hits:
             return "没有找到匹配的刻印记忆，无法标记。"
 
         item = hits[0].item
-        store = self._stores.get(scope_key(*_split_scope(recaller)))
-        if store is None:
-            store = next(iter(self._stores.values()))
         item.depth = 5
+        item.was_pinned = True
         await store.upsert(item)
 
         count = sum(1 for entry in store.all_items() if entry.active and entry.depth >= 5)
@@ -359,29 +425,25 @@ class LegacyEngine:
             reminder = f"\n提示：已有 {count} 条不可撤回刻印，建议定期清理。"
         return f"已标记「{item.title}」为不可撤回刻印。{reminder}"
 
-    async def forget(self, title: str) -> str:
-        recaller = self._any_recaller()
-        if recaller is None:
-            return "插件未启用或尚未初始化完成。"
+    async def forget(self, title: str, chat_stream: Any = None) -> str:
+        """软删除当前作用域内的记忆；永久记忆拒绝删除。"""
+
+        resolved = self._scope_callable(chat_stream)
+        if resolved is None:
+            return "当前会话不在白名单内或身份无法确认，拒绝访问记忆。"
+        _, store, recaller = resolved
+
         hits = await recaller.search(str(title or ""))
         if not hits:
             return "没有找到匹配的刻印记忆。"
         item = hits[0].item
-        store = self._stores.get(scope_key(*_split_scope(recaller)))
-        if store is None:
-            store = next(iter(self._stores.values()))
+        if item.depth >= 5 or item.was_pinned:
+            return (
+                f"「{item.title}」是永久记忆（不可撤回），不能用忘记工具直接删除。"
+                "请在插件 WebUI 的记忆清单中确认删除。"
+            )
         await store.set_status(item.id, "deleted")
         return f"已忘记「{item.title}」，原分片已备份。"
-
-    def _any_recaller(self) -> Optional[Recaller]:
-        if len(self._recallers) == 1:
-            return next(iter(self._recallers.values()))
-        for key in self._cfg.scope.allow_users or []:
-            platform, _, user_id = str(key).partition(":")
-            recaller = self._recallers.get(scope_key(platform.strip(), user_id.strip()))
-            if recaller is not None:
-                return recaller
-        return None
 
     # ── 辅助 ────────────────────────────────────────────────────
     def _allowed_scopes(self) -> List[Tuple[str, str]]:
@@ -539,7 +601,10 @@ class LegacyLookupTool(BaseTool):
         self._engine = get_engine(str(Path(__file__).resolve().parent.parent))
 
     async def execute(self, function_args: Dict[str, Any]) -> Dict[str, Any]:
-        content = await self._engine.lookup(str((function_args or {}).get("query") or ""))
+        content = await self._engine.lookup(
+            str((function_args or {}).get("query") or ""),
+            chat_stream=getattr(self, "chat_stream", None),
+        )
         return {"name": self.name, "content": content}
 
 
@@ -557,7 +622,10 @@ class LegacyPinTool(BaseTool):
         self._engine = get_engine(str(Path(__file__).resolve().parent.parent))
 
     async def execute(self, function_args: Dict[str, Any]) -> Dict[str, Any]:
-        content = await self._engine.pin(str((function_args or {}).get("title") or ""))
+        content = await self._engine.pin(
+            str((function_args or {}).get("title") or ""),
+            chat_stream=getattr(self, "chat_stream", None),
+        )
         return {"name": self.name, "content": content}
 
 
@@ -575,7 +643,10 @@ class LegacyForgetTool(BaseTool):
         self._engine = get_engine(str(Path(__file__).resolve().parent.parent))
 
     async def execute(self, function_args: Dict[str, Any]) -> Dict[str, Any]:
-        content = await self._engine.forget(str((function_args or {}).get("title") or ""))
+        content = await self._engine.forget(
+            str((function_args or {}).get("title") or ""),
+            chat_stream=getattr(self, "chat_stream", None),
+        )
         return {"name": self.name, "content": content}
 
 
