@@ -1468,7 +1468,10 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
                 ),
             }
 
-        removed = await store.hard_delete(item_id)
+        try:
+            removed = await store.hard_delete(item_id)
+        except Exception as exc:
+            return {"ok": False, "permanent": is_permanent, "error": str(exc)}
         return {"ok": removed, "permanent": is_permanent}
 
     @API("webui_clear_confirmed", description="清空当前私聊全部刻印（已确认，自动备份）", version="1")
@@ -1482,7 +1485,10 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         store = self._ui_store()
         if store is None:
             return {"ok": False, "error": "存储未就绪"}
-        count = await store.clear_all()
+        try:
+            count = await store.clear_all()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
         return {"ok": True, "removed": count}
 
     @API("webui_set_status", description="停用/启用/删除单条刻印", version="1")
@@ -1508,7 +1514,10 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             return {"ok": False, "error": "存储未就绪"}
         if not validate_item_id(item_id):
             return {"ok": False, "error": "非法的条目 ID"}
-        return {"ok": await store.hard_delete(item_id)}
+        try:
+            return {"ok": await store.hard_delete(item_id)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     @API("webui_clear", description="清空当前私聊的全部刻印（先备份）", version="1")
     async def api_clear(self, confirm: str = "") -> Dict[str, Any]:
@@ -1520,7 +1529,10 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         expected = store.scope_key.split(":")[-1]
         if str(confirm).strip() != expected:
             return {"ok": False, "error": f"确认失败：请在 confirm 中填写 {expected}"}
-        count = await store.clear_all()
+        try:
+            count = await store.clear_all()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
         return {"ok": True, "removed": count}
 
     # ══════════════════════════════════════════════════════════
