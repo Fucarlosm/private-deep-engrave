@@ -1,5 +1,31 @@
 # 更新日志
 
+## v0.1.5
+
+### 兼容性扩展
+
+- **适配 MaiBot 1.0.0 起的全部版本**：`host_application` 由 `1.4.0~1.4.99` 放宽为
+  `1.0.0~1.4.99`。经比对各版本源码，插件用到的两代 Hook 载荷已全部覆盖。
+- **双代 Hook 载荷兼容**：MaiBot 1.0–1.1 的 `before_model_request` 传 `messages`
+  （`{"role","content"}` 字典），1.2 起改为 `items`（Context Item 快照）。
+  插件现在同时接受两者：有 `items` 按快照格式追加，否则退回 `messages` 追加
+  system 文本消息，并各自返回对应的 `modified_kwargs` 键。
+- **旧 SDK 防御式导入**：`HookHandler` / `HookMode` / `ToolParameterInfo` 改为
+  分步探测。SDK 2.5.x（MaiBot 1.0）若缺少这些符号，插件退化为「工具与 WebUI 可用、
+  不自动注入记忆」，而不是 import 失败导致整体崩溃。
+
+### 修复
+
+- **同一方法叠加两个 `@API` 装饰器**：`webui_clear_confirmed` 与
+  `webui_storage_files` 曾被同时标注在 `api_storage_files` 上，后应用的装饰器
+  覆盖前者，导致宿主报 `WebUI 页面 storage 引用了未注册的静态 API` 并使整个插件
+  注册失败。现已拆分为各自独立的方法。
+
+### 验证
+
+- 三代宿主路径：items（1.2+）、messages（1.0–1.1）、legacy（0.x），共 17 项断言通过。
+- 实测宿主加载：`已加载：作用域 qq:1807148109，条目 47，嵌入 就绪，学习LLM 就绪`。
+
 ## v0.1.4
 
 ### 修复
