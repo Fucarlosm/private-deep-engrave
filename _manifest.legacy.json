@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "name": "私聊深度刻印 (Private Deep Engrave)",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "只对白名单私聊生效：从 MaiBot 既有摘要中提炼可陈述事实并刻印为持久记忆。不学习人设与说话方式。",
   "author": {
     "name": "local",
