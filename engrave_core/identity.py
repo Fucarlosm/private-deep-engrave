@@ -7,9 +7,13 @@
 * ``before_model_request`` 只给 ``session_id``（随机哈希，自身不含身份信息）；
 * 工具调用会额外注入 ``stream_id`` / ``chat_id`` / ``user_id`` / ``platform`` / ``group_id``。
 
-因此身份不能从参数推断，必须向宿主查询会话注册表：
-``chat.get_all_streams`` 返回 ``session_id`` 与 ``platform`` / ``user_id`` /
-``group_id`` / ``chat_type`` 的权威对应关系。
+因此身份不能从参数推断，必须向宿主查询会话注册表。
+这里使用 ``chat.get_private_streams``（manifest 已声明）获取私聊会话的
+``session_id`` 与 ``platform`` / ``user_id`` 权威对应关系。
+
+不使用 ``chat.get_all_streams``：宿主按 manifest 声明的能力发放权限令牌，
+未声明的能力调用会被拒绝，误用会让身份解析永久失败、核心功能整体不可用。
+该私聊专用接口本身不返回群聊，等于在数据源层面就完成了会话类型过滤。
 
 原则：**无法确定作用域时一律拒绝**，不做「大概率是对的」的猜测。
 """
@@ -86,13 +90,21 @@ class ScopeResolver:
         return identity
 
     async def _fetch(self, session_id: str) -> Optional[StreamIdentity]:
-        """向宿主会话注册表查询身份。"""
+        """向宿主会话注册表查询身份。
+
+        只调用 manifest 中已声明的 ``chat.get_private_streams``：
+        宿主按声明能力发放权限令牌，未声明的能力调用会被直接拒绝
+        （``E_CAPABILITY_DENIED``），因此不能使用 ``get_all_streams``。
+
+        该接口本身只返回私聊流，天然排除群聊；若目标 session 不在其中，
+        说明它属于群聊或已不存在，两种情况下都应拒绝访问。
+        """
 
         if self._chat is None:
             return None
 
         try:
-            raw = await self._chat.get_all_streams()
+            raw = await self._chat.get_private_streams()
         except Exception:
             return None
 
@@ -110,17 +122,18 @@ class ScopeResolver:
             is_group_flag = item.get("is_group_session")
             if not chat_type:
                 chat_type = "group" if (group_id or is_group_flag) else "private"
-            if chat_type not in ("private", "group"):
+            # 只信任私聊：即便接口谎报，群聊身份也一律拒绝
+            if chat_type != "private" or group_id:
                 return None
             # 私聊必须有 user_id 才能构成有效作用域
-            if chat_type == "private" and not user_id:
+            if not user_id:
                 return None
             return StreamIdentity(
                 session_id=session_id,
                 platform=platform,
                 user_id=user_id,
-                group_id=group_id,
-                chat_type=chat_type,
+                group_id="",
+                chat_type="private",
             )
         return None
 
