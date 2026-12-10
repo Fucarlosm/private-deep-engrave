@@ -473,6 +473,258 @@
           ]
         }
       ]
+    },
+    {
+      "mode": "declarative",
+      "id": "storage",
+      "title": "存储文件",
+      "description": "直接查看插件写到磁盘的每一个 TOML 分片，可展开原文核对，也可整片删除（删除前自动备份）。",
+      "icon": "database",
+      "poll_interval_seconds": 30,
+      "queries": {
+        "files": {
+          "api": "webui_storage_files",
+          "version": "1"
+        },
+        "pins": {
+          "api": "webui_pin_items",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "delete_shard": {
+          "api": "webui_delete_shard",
+          "version": "1",
+          "parameters": {
+            "path": {
+              "type": "string",
+              "required": true,
+              "max_length": 500
+            },
+            "confirm": {
+              "type": "string",
+              "required": true,
+              "max_length": 500
+            }
+          },
+          "confirmation": "确认删除这个分片文件？它会移除该类型下的全部记忆，插件会先自动备份到 backup 目录。"
+        }
+      },
+      "content": [
+        {
+          "type": "card",
+          "label": "这些文件是什么",
+          "children": [
+            {
+              "type": "text",
+              "value": "记忆不使用数据库，全部以可读 TOML 分片存放：person/object/promise/preference/boundary/habit 按类型分开，event 按年份拆分；vectors 目录是向量索引，删掉只会导致重新计算。"
+            },
+            {
+              "type": "text",
+              "value": "manifest.toml 记录分片清单与校验和，由插件维护，不能直接删除。"
+            },
+            {
+              "type": "text",
+              "value": "删除分片属于危险操作：该类型下的记忆会全部消失。删除前会自动复制到 backup/ 目录，必要时可手工恢复。"
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "columns": 3,
+          "children": [
+            {
+              "type": "stat",
+              "label": "分片文件数",
+              "value": {
+                "scope": "query",
+                "source": "files",
+                "field": "total"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "永久记忆条数",
+              "value": {
+                "scope": "query",
+                "source": "pins",
+                "field": "count"
+              }
+            },
+            {
+              "type": "stat",
+              "label": "存储目录",
+              "value": {
+                "scope": "query",
+                "source": "files",
+                "field": "dir"
+              }
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "label": "存储文件清单",
+          "value": {
+            "scope": "query",
+            "source": "files",
+            "field": "files"
+          },
+          "columns": [
+            {
+              "field": "path",
+              "label": "文件"
+            },
+            {
+              "field": "kind",
+              "label": "类型"
+            },
+            {
+              "field": "items",
+              "label": "条目数"
+            },
+            {
+              "field": "size_kb",
+              "label": "大小(KB)"
+            },
+            {
+              "field": "modified",
+              "label": "最后修改"
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "怎么查看某个分片的原文",
+          "default_open": false,
+          "children": [
+            {
+              "type": "text",
+              "value": "用「召回测试」页上方的接口或在宿主的插件 API 面板调用 webui_read_toml，传入表中的 path 即可看到完整 TOML 文本。"
+            },
+            {
+              "type": "text",
+              "value": "也可以直接打开存储目录（见上方「存储目录」）用文本编辑器查看，文件是标准 TOML，字段含义在 README 的「存储结构」一节有说明。"
+            }
+          ]
+        },
+        {
+          "type": "button",
+          "label": "删除一个分片（需二次确认）",
+          "action": "delete_shard",
+          "variant": "danger"
+        }
+      ]
+    },
+    {
+      "mode": "declarative",
+      "id": "pins",
+      "title": "永久记忆",
+      "description": "列出所有不可撤回的记忆。这里是唯一可以直接永久删除它们的地方，且必须二次确认。",
+      "icon": "list",
+      "poll_interval_seconds": 30,
+      "queries": {
+        "pins": {
+          "api": "webui_pin_items",
+          "version": "1"
+        }
+      },
+      "actions": {
+        "hard_delete": {
+          "api": "webui_hard_delete_item",
+          "version": "1",
+          "parameters": {
+            "item_id": {
+              "type": "string",
+              "required": true,
+              "max_length": 100
+            },
+            "confirm": {
+              "type": "string",
+              "required": true,
+              "max_length": 100
+            }
+          },
+          "confirmation": "永久删除不可撤销。请确认这是一条你确实不再需要的记忆，插件会先备份分片。"
+        }
+      },
+      "content": [
+        {
+          "type": "card",
+          "label": "为什么单独一页",
+          "children": [
+            {
+              "type": "text",
+              "value": "永久记忆（depth 5）不会被自动淘汰，也不会因为长期没被提起而衰减，会一直占用上下文预算。"
+            },
+            {
+              "type": "text",
+              "value": "普通记忆可以用「忘记」工具让 bot 自行处理；永久记忆不允许 bot 自行删除，必须由你在这个页面手动确认。"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "label": "当前永久记忆条数",
+          "value": {
+            "scope": "query",
+            "source": "pins",
+            "field": "count"
+          }
+        },
+        {
+          "type": "table",
+          "label": "永久记忆清单",
+          "value": {
+            "scope": "query",
+            "source": "pins",
+            "field": "items"
+          },
+          "columns": [
+            {
+              "field": "title",
+              "label": "标题"
+            },
+            {
+              "field": "kind",
+              "label": "类型"
+            },
+            {
+              "field": "canonical",
+              "label": "内容"
+            },
+            {
+              "field": "first_seen",
+              "label": "记住时间"
+            },
+            {
+              "field": "id",
+              "label": "条目 ID"
+            }
+          ]
+        },
+        {
+          "type": "collapsible",
+          "label": "删除前请确认",
+          "default_open": true,
+          "children": [
+            {
+              "type": "text",
+              "value": "永久删除需要把「条目 ID」原样填入确认框。这是刻意设计的摩擦：永久记忆通常承载关系与约定，误删无法通过重聊恢复。"
+            },
+            {
+              "type": "text",
+              "value": "如果只是不想让它再出现在对话里，可以考虑把 depth 降回 4 而不是删除，这样数据仍在，只是不再常驻注入。"
+            }
+          ]
+        },
+        {
+          "type": "button",
+          "label": "永久删除一条记忆（需输入条目 ID 确认）",
+          "action": "hard_delete",
+          "variant": "danger"
+        }
+      ]
     }
   ]
 }
