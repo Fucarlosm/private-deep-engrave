@@ -73,38 +73,6 @@ def _load_toml(path: Path) -> Dict[str, Any]:
         return {}
 
 
-def _load_plugin_config(plugin_dir: Path, log: Any) -> Dict[str, Any]:
-    """读取插件自身的运行配置。
-
-    仓库不携带 ``config.toml``（含密钥，已被 .gitignore 排除），只提供
-    ``config.example.toml``。缺失时读取示例并给出明确提示，避免用户
-    面对「插件毫无反应」却无从下手。
-
-    Args:
-        plugin_dir: 插件目录。
-        log: 日志对象。
-
-    Returns:
-        Dict[str, Any]: 配置字典；两个文件都不存在时为空字典。
-    """
-
-    for name in ("config.toml", "config.example.toml"):
-        path = plugin_dir / name
-        if not path.exists():
-            continue
-        data = _load_toml(path)
-        if name == "config.example.toml":
-            try:
-                log.warning(
-                    "[private-deep-engrave] 未找到 config.toml，已回退读取 config.example.toml。"
-                    "请复制该文件为 config.toml 并填写 scope 与模型配置后再启用插件。"
-                )
-            except Exception:
-                pass
-        return data
-    return {}
-
-
 # ══════════════════════════════════════════════════════════════════
 # 运行时引擎
 # ══════════════════════════════════════════════════════════════════
@@ -128,6 +96,8 @@ class LegacyEngine:
         self._llm: Optional[LLMClient] = None
         self._learning: Optional[LearningPipeline] = None
         self._pending: Dict[str, List[Dict[str, Any]]] = {}
+        # 待统合批次：{scope_key: [ [entry,...], ... ]}
+        self._batches: Dict[str, List[List[Dict[str, Any]]]] = {}
         self._worker: Optional[asyncio.Task] = None
         self._stopping = False
         self._ready = False
@@ -146,7 +116,7 @@ class LegacyEngine:
         if self._ready:
             return True
 
-        raw = _load_plugin_config(self._plugin_dir, self._log)
+        raw = _load_toml(self._plugin_dir / "config.toml")
         self._cfg = parse_config(raw)
 
         if not self._cfg.plugin.enabled:
@@ -287,7 +257,14 @@ class LegacyEngine:
         return any(len(bucket) >= threshold for bucket in self._pending.values())
 
     async def _run_cycle(self) -> None:
+        """消费累积批次；每满 ``consolidate_every`` 批才调用一次模型。
+
+        0.x 没有可用的压缩摘要目录约定，因此始终只用本作用域的消息兜底，
+        天然不会跨会话取材料；统合策略与 1.x 保持一致以节省 token。
+        """
+
         threshold = max(1, int(self._cfg.learning.batch_message_threshold))
+        consolidate_every = max(1, int(getattr(self._cfg.learning, "consolidate_every", 10) or 10))
 
         for key, bucket in list(self._pending.items()):
             if len(bucket) < threshold:
@@ -295,13 +272,26 @@ class LegacyEngine:
             batch = bucket[:]
             self._pending[key] = []
 
+            # 第一批消息就攒进待统合池，攒满 N 批再一起处理
+            self._batches.setdefault(key, []).append(batch)
+            if len(self._batches[key]) < consolidate_every:
+                self._log.debug(
+                    f"[private-deep-engrave] 学习累积[{key}]："
+                    f"{len(self._batches[key])}/{consolidate_every} 批"
+                )
+                continue
+
+            merged: List[Dict[str, Any]] = []
+            for chunk in self._batches.pop(key, []):
+                merged.extend(chunk)
+
             store = self._stores.get(key)
             writer = self._writers.get(key)
             if store is None or writer is None or self._learning is None:
                 continue
 
             try:
-                summary = build_summary_prompt(None, [entry["text"] for entry in batch[-12:]])
+                summary = build_summary_prompt(None, [entry["text"] for entry in merged[-12:]])
                 if not summary:
                     continue
                 candidates, error = await self._learning.extract(
@@ -315,11 +305,11 @@ class LegacyEngine:
                 if not limited:
                     continue
 
-                source_ids = [entry["message_id"] for entry in batch if entry.get("message_id")]
+                source_ids = [entry["message_id"] for entry in merged if entry.get("message_id")]
                 outcome = await writer.merge([c.to_item(source_ids) for c in limited])
                 self._log.info(
-                    f"[private-deep-engrave] 学习完成[{key}]：新增 {outcome.created}、"
-                    f"强化 {outcome.reinforced}、更新 {outcome.superseded}"
+                    f"[private-deep-engrave] 统合完成[{key}]：{consolidate_every} 批并作一次，"
+                    f"新增 {outcome.created}、强化 {outcome.reinforced}、更新 {outcome.superseded}"
                 )
 
                 if self._embedding is not None and self._embedding.ready:
