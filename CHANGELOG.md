@@ -1,5 +1,26 @@
 # 更新日志
 
+## v0.1.3
+
+### 修复
+
+- **身份解析调用了未声明的能力**：`engrave_core/identity.py` 使用
+  `chat.get_all_streams`，但 manifest 只声明了 `chat.get_private_streams`。
+  宿主按声明能力发放权限令牌，未声明的调用会被 `E_CAPABILITY_DENIED` 拒绝，
+  异常被吞掉后身份解析永久失败，导致注入与三个工具全部拒绝执行。
+  现改用已声明的 `chat.get_private_streams`，该接口本身只返回私聊流，
+  在数据源层面即完成会话类型过滤。
+- **能力声明收敛**：manifest 由 6 项精简为实际使用的 2 项
+  （`chat.get_private_streams`、`config.get`）。原声明中的
+  `config.get_all`、`message.get_recent`、`message.build_readable`、
+  `maisaka.context.append` 从未被调用，属于多余授权。
+
+### 测试改进
+
+- 新增「按 manifest 授权」的测试替身：未声明能力调用会抛错，
+  与宿主 `AuthorizationManager` 行为一致。此前的替身暴露任意方法，
+  因而漏检了本问题。
+
 ## v0.1.2
 
 ### 修复
