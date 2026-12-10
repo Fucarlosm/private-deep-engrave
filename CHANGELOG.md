@@ -1,5 +1,28 @@
 # 更新日志
 
+## v0.1.6
+
+### 安全修复
+
+- **0.x 兼容模式下的跨用户记忆访问**：`legacy_shim.py` 的三个工具
+  （`lookup` / `pin` / `forget`）统一通过 `_any_recaller()` 取「首个白名单作用域」，
+  且未使用宿主注入的 `chat_stream` 校验调用者。当 `scope.allow_users` 配置多个
+  私聊时，任何会话都能读取、修改或删除其他私聊的记忆。
+
+  修复方式：
+  - 新增 `_resolve_stream_scope(chat_stream)`，从 0.x `ChatStream` 的
+    `platform` / `user_info.user_id` / `group_info` 取得可信身份，命中白名单私聊才放行；
+  - 群聊、非白名单、缺字段、`chat_stream` 为 None 一律拒绝并返回明确原因；
+  - **彻底移除** `_any_recaller()` 与所有 `next(iter(self._stores.values()))`
+    回退逻辑，删除操作只作用于当前会话自己的库；
+  - `engrave_forget` 同步增加永久记忆保护，与 1.x 行为一致。
+
+### 验证
+
+- 0.x 隔离用例 18 项全过：身份解析（白名单 A/B、非白名单、群聊、None）、
+  查询隔离（A 只见 A、B 只见 B）、pin/forget 隔离（互不影响、拒绝越权）、
+  回退逻辑已移除。
+
 ## v0.1.5
 
 ### 兼容性扩展
