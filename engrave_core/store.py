@@ -68,6 +68,8 @@ class EngraveItem:
     access_count: int = 0
     last_access: str = ""
     evidence_count: int = 1
+    # 是否为手动 pin 的永久记忆；与 depth 分开记录，便于取消 pin 后保留原深度
+    was_pinned: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为可写入 TOML 的字典。"""
@@ -89,6 +91,7 @@ class EngraveItem:
             "access_count": int(self.access_count),
             "last_access": self.last_access,
             "evidence_count": int(self.evidence_count),
+            "was_pinned": bool(self.was_pinned),
         }
 
     @classmethod
@@ -112,6 +115,7 @@ class EngraveItem:
             access_count=int(data.get("access_count") or 0),
             last_access=str(data.get("last_access") or ""),
             evidence_count=int(data.get("evidence_count") or 1),
+            was_pinned=bool(data.get("was_pinned") or False),
         )
 
     @property
