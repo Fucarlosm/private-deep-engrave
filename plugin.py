@@ -27,25 +27,81 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# ── 宿主探测：先判断是 1.x（maibot_sdk）还是 0.x（src.plugin_system）──────
+# ── 宿主探测：1.x（maibot_sdk）/ 0.x（src.plugin_system）──────────────
+# 1.x 内部也分两代，导入必须分步探测，缺哪个就退化为占位符，
+# 不能因为「旧 SDK 没有 HookHandler」让整个插件 import 失败：
+#   * SDK 2.5.x（MaiBot 1.0）      —— 也许没有 HookHandler/HookOrder
+#   * SDK 2.7.x 起（MaiBot 1.2）    —— Hook 载荷从 messages 改为 items
+#   * SDK 2.23.x（MaiBot 1.4.8）    —— 当前版本
 try:  # 1.x 路径
-    from maibot_sdk import API, HookHandler, MaiBotPlugin, Tool
-    from maibot_sdk.types import HookMode, ToolParameterInfo, ToolParamType
+    from maibot_sdk import API, MaiBotPlugin, Tool
 
     _SDK_AVAILABLE = True
 except Exception:  # pragma: no cover - 0.x 环境
     _SDK_AVAILABLE = False
 
+# Hook 三件套单独探测：旧 SDK 缺失时函数仍注册，但不会挂到命名 Hook 上，
+# 此时插件退化为「工具可查、不会自动注入」，而不是整体崩溃。
+try:
+    from maibot_sdk import HookHandler as _HookHandler
+except Exception:  # pragma: no cover - 旧版 SDK
+    _HookHandler = None
+
+try:
+    from maibot_sdk.types import HookMode as _HookMode
+except Exception:  # pragma: no cover - 旧版 SDK
+    _HookMode = None
+
+try:
+    from maibot_sdk.types import ToolParameterInfo, ToolParamType
+except Exception:  # pragma: no cover - 旧版 SDK
+    class ToolParameterInfo:  # type: ignore[no-redef]
+        def __init__(self, **kwargs: Any) -> None:
+            self.__dict__.update(kwargs)
+
+    class ToolParamType:  # type: ignore[no-redef]
+        STRING = "string"
+        INTEGER = "integer"
+        NUMBER = "number"
+        BOOLEAN = "boolean"
+
+
+def HookHandler(hook: str, **kwargs: Any):  # type: ignore[no-redef]
+    """注册命名 Hook；旧版 SDK 无此能力时退化为空装饰器。
+
+    退化后插件不会自动注入记忆，但工具与 WebUI 仍然可用，
+    并在加载日志中明确提示，避免「装了但没反应」的困惑。
+
+    Args:
+        hook: 目标 Hook 名称。
+        **kwargs: 透传给 SDK 的参数。
+
+    Returns:
+        Callable: 装饰器。
+    """
+
+    if _HookHandler is None:
+        def _passthrough(func: Any) -> Any:
+            return func
+        return _passthrough
+    return _HookHandler(hook, **kwargs)
+
+
+class _HookModeCompat:  # type: ignore[no-redef]
+    """``HookMode`` 的兼容占位。"""
+
+    BLOCKING = "blocking"
+    OBSERVE = "observe"
+
+
+HookMode = _HookMode if _HookMode is not None else _HookModeCompat
+
+
+if not _SDK_AVAILABLE:  # pragma: no cover - 0.x 环境
     class MaiBotPlugin:  # type: ignore[no-redef]
         """0.x 环境下的占位基类，仅在类型检查时使用。"""
 
     def API(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
-        def decorator(func: Any) -> Any:
-            return func
-
-        return decorator
-
-    def HookHandler(*args: Any, **kwargs: Any):  # type: ignore[no-redef]
         def decorator(func: Any) -> Any:
             return func
 
@@ -56,20 +112,6 @@ except Exception:  # pragma: no cover - 0.x 环境
             return func
 
         return decorator
-
-    class HookMode:  # type: ignore[no-redef]
-        BLOCKING = "blocking"
-        OBSERVE = "observe"
-
-    class ToolParameterInfo:  # type: ignore[no-redef]
-        def __init__(self, **kwargs: Any) -> None:
-            self.__dict__.update(kwargs)
-
-    class ToolParamType:  # type: ignore[no-redef]
-        STRING = "string"
-        INTEGER = "integer"
-        NUMBER = "number"
-        BOOLEAN = "boolean"
 
 # ── 内部实现导入 ────────────────────────────────────────────────
 # 1.x 以包形式加载（submodule_search_locations 指向插件目录），相对导入可用；
@@ -388,6 +430,7 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
     async def on_before_model_request(
         self,
         items: Any = None,
+        messages: Any = None,
         match_text: str = "",
         reply_message_id: str = "",
         **kwargs: Any,
@@ -396,6 +439,11 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
 
         整个召回受 ``recall.timeout_ms`` 约束，超时静默跳过。
 
+        **载荷兼容**：宿主的 Hook 载荷在两代之间重构过——
+        MaiBot 1.0–1.1 传 ``messages``（``{"role", "content"}`` 字典列表），
+        1.2 起改传 ``items``（Context Item 快照）。这里两路都接：
+        有 ``items`` 就按快照格式追加，否则退回 ``messages`` 追加纯文本消息。
+
         安全前提：只向**白名单私聊**注入。session_id 本身不含身份，
         必须回查宿主会话注册表确认 platform/user_id，无法确认时直接放弃注入，
         宁可少注入也不能把 A 的记忆泄漏给 B。
@@ -403,7 +451,14 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
 
         if not self._enabled() or not self._cfg.recall.enabled:
             return {"action": "continue"}
-        if not isinstance(items, list) or not items:
+
+        payload_key = ""
+        payload: Any = None
+        if isinstance(items, list) and items:
+            payload_key, payload = "items", items
+        elif isinstance(messages, list) and messages:
+            payload_key, payload = "messages", messages
+        if payload is None:
             return {"action": "continue"}
 
         try:
@@ -418,12 +473,16 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
             if not block:
                 return {"action": "continue"}
 
-            item = self._build_system_item(block)
-            if item is None:
-                return {"action": "continue"}
+            if payload_key == "items":
+                item = self._build_system_item(block)
+                if item is None:
+                    return {"action": "continue"}
+                payload.append(item)
+            else:
+                # 1.0–1.1：直接追加 system 角色的纯文本消息
+                payload.append({"role": "system", "content": block})
 
-            items.append(item)
-            return {"action": "continue", "modified_kwargs": {"items": items}}
+            return {"action": "continue", "modified_kwargs": {payload_key: payload}}
         except asyncio.TimeoutError:
             self._log_debug("召回超时，本轮跳过注入")
             return {"action": "continue"}
@@ -1286,7 +1345,6 @@ class PrivateDeepEngravePlugin(MaiBotPlugin):
         changed = await store.set_status(item_id, status)
         return {"ok": changed, "status": status}
 
-    @API("webui_clear_confirmed", description="清空当前私聊全部刻印（已确认，自动备份）", version="1")
     @API("webui_storage_files", description="列出存储目录中的 TOML 分片文件", version="1")
     async def api_storage_files(self) -> Dict[str, Any]:
         """列出当前作用域的存储文件，供用户直接检查与删除。
