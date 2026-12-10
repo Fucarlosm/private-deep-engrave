@@ -35,6 +35,18 @@ KINDS: Tuple[str, ...] = ("person", "object", "promise", "preference", "boundary
 _SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+class StoreError(RuntimeError):
+    """存储层异常基类。"""
+
+
+class BackupError(StoreError):
+    """备份失败，删除类操作已中止。"""
+
+
+class StoreWriteError(StoreError):
+    """落盘失败，内存状态已回滚。"""
+
+
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -482,37 +494,92 @@ class EngraveStore:
             return True
 
     async def hard_delete(self, item_id: str) -> bool:
-        """硬删除，删除前自动备份整个作用域目录。"""
+        """硬删除单条刻印，删除前强制备份。
+
+        备份失败会直接抛出异常并**中止删除**：宁可不删，也不能在承诺了
+        「删除前自动备份」的情况下把数据真的弄丢。
+
+        Args:
+            item_id: 目标条目 ID。
+
+        Returns:
+            bool: 是否真的删除了条目。
+
+        Raises:
+            BackupError: 备份失败，删除未执行。
+            StoreWriteError: 删除后写盘失败，内存已回滚。
+        """
 
         async with self._lock:
             if item_id not in self._items:
                 return False
-            await asyncio.to_thread(self._backup_sync)
-            self._items.pop(item_id, None)
-            await asyncio.to_thread(self._flush_sync)
+            await asyncio.to_thread(self._backup_or_raise)
+            removed = self._items.pop(item_id, None)
+            try:
+                await asyncio.to_thread(self._flush_sync)
+            except Exception as exc:
+                # 落盘失败时恢复内存状态，避免内存与磁盘长期不一致
+                if removed is not None:
+                    self._items[item_id] = removed
+                raise StoreWriteError(f"删除后写盘失败，已回滚: {exc}") from exc
             return True
 
     async def clear_all(self) -> int:
-        """清空本作用域全部刻印，返回删除条数。"""
+        """清空本作用域全部刻印，返回删除条数。
+
+        与 ``hard_delete`` 一致：备份失败直接中止，不做「假装成功」的清空。
+
+        Returns:
+            int: 实际删除的条数。
+
+        Raises:
+            BackupError: 备份失败，清空未执行。
+            StoreWriteError: 清空后写盘失败，内存已回滚。
+        """
 
         async with self._lock:
             count = len(self._items)
             if count == 0:
                 return 0
-            await asyncio.to_thread(self._backup_sync)
+            await asyncio.to_thread(self._backup_or_raise)
+            snapshot = dict(self._items)
             self._items.clear()
-            await asyncio.to_thread(self._flush_sync)
+            try:
+                await asyncio.to_thread(self._flush_sync)
+            except Exception as exc:
+                self._items = snapshot
+                raise StoreWriteError(f"清空后写盘失败，已回滚: {exc}") from exc
             return count
 
-    def _backup_sync(self) -> None:
+    def _backup_sync(self) -> bool:
+        """尝试备份整个作用域目录。
+
+        Returns:
+            bool: 备份是否成功；目录不存在时视为无需备份，返回 True。
+        """
+
         if not self._dir.exists():
-            return
+            return True
         target = self._backup_dir / _utc_stamp()
         try:
             self._backup_dir.mkdir(parents=True, exist_ok=True)
             shutil.copytree(self._dir, target, dirs_exist_ok=True)
         except Exception:
-            pass
+            return False
+        return True
+
+    def _backup_or_raise(self) -> None:
+        """备份失败时抛出 ``BackupError``，供删除类操作调用。
+
+        Raises:
+            BackupError: 备份无法完成。
+        """
+
+        if not self._backup_sync():
+            raise BackupError(
+                f"备份失败，已取消删除以免数据不可恢复（备份目录: {self._backup_dir}）。"
+                "请检查磁盘空间与目录写入权限后重试。"
+            )
 
     def _append_journal_sync(self, op: str, payload: Dict[str, Any]) -> None:
         if not self._section.journal_enabled:
