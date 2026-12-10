@@ -218,7 +218,7 @@ class PluginSection(_Base):
         hint="默认关闭。填好模型配置后再打开。",
     )
     config_version: str = _f(
-        "0.1.0",
+        "0.1.1",
         "配置版本",
         label="配置版本（请勿手动修改）",
         hint="供升级时比对用，改动它可能触发配置迁移。",
@@ -317,10 +317,10 @@ class LLMSection(_Base):
         hint="提炼事实建议 0.2-0.5，太高容易编造细节。",
     )
     max_tokens: int = _f(
-        2048,
+        8192,
         "最大输出长度",
         label="最大输出长度（token，限制单次返回的长度）",
-        hint="太小会导致 JSON 被截断，建议不低于 1024。",
+        hint="推理型模型会把额度先花在思考上，正文可能为空；建议不低于 4096。",
     )
     timeout_seconds: int = _f(
         60,
@@ -382,6 +382,12 @@ class LearningSection(_Base):
         "单轮写入上限（条）",
         label="单轮写入上限（条）（一轮最多写入多少条记忆）",
         hint="超出部分留到下一轮，避免一次性灌爆记忆库。",
+    )
+    consolidate_every: int = _f(
+        10,
+        "统合批次（每 N 批调用一次模型）",
+        label="统合批次（每多少批才真正调用一次 LLM 并落盘）",
+        hint="调大可显著降低 token 消耗与磁盘写入频率；调小则记忆更新更及时。默认 10。",
     )
     min_confidence: float = _f(
         0.35,
