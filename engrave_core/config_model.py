@@ -218,7 +218,7 @@ class PluginSection(_Base):
         hint="默认关闭。填好模型配置后再打开。",
     )
     config_version: str = _f(
-        "0.1.4",
+        "0.1.5",
         "配置版本",
         label="配置版本（请勿手动修改）",
         hint="供升级时比对用，改动它可能触发配置迁移。",
